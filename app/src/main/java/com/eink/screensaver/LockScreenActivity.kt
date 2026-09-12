@@ -148,6 +148,19 @@ class LockScreenActivity : AppCompatActivity() {
     private lateinit var newsSection: FrameLayout
     private lateinit var newsText: TextView
 
+    /**
+     * The headlines currently on the panel, and the cache they were picked
+     * from. The selection is made once per lock cycle, not once per redraw:
+     * with shuffle on, picking again in every [updateDisplay] meant the news
+     * changed under the user on the wake that precedes an unlock, and again on
+     * the redraw that follows the fetch at lock. It is re-picked only when the
+     * cache itself changes — which is the fetch at lock — or when the number of
+     * headlines to show does.
+     */
+    private var newsSelection: List<NewsItem> = emptyList()
+    private var newsSelectionSource: String? = null
+    private var newsSelectionCount = 0
+
     // Stickers
     private lateinit var stickersSection: LinearLayout
 
@@ -957,6 +970,25 @@ class LockScreenActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * The headlines to draw, held steady between redraws. A new selection is
+     * made only when [json] differs from the one the current selection came
+     * from — a fresh fetch, or the first draw of this lock cycle.
+     */
+    private fun pickNewsToShow(json: String, displayCount: Int): List<NewsItem> {
+        if (json == newsSelectionSource && displayCount == newsSelectionCount) {
+            return newsSelection
+        }
+        var items = NewsFetcher.itemsFromJson(json)
+        if (PrefsManager.isNewsShuffle(this)) {
+            items = items.shuffled()
+        }
+        newsSelection = items.take(displayCount)
+        newsSelectionSource = json
+        newsSelectionCount = displayCount
+        return newsSelection
+    }
+
     private fun updateDisplay() {
         val now = Date()
         val ctx = this
@@ -1037,13 +1069,8 @@ class LockScreenActivity : AppCompatActivity() {
         if (PrefsManager.isBlockNewsEnabled(ctx)) {
             val newsJson = PrefsManager.getNewsCacheJson(ctx)
             if (newsJson.isNotBlank()) {
-                var items = NewsFetcher.itemsFromJson(newsJson)
+                val items = pickNewsToShow(newsJson, PrefsManager.getNewsDisplayCount(ctx))
                 if (items.isNotEmpty()) {
-                    val displayCount = PrefsManager.getNewsDisplayCount(ctx)
-                    if (PrefsManager.isNewsShuffle(ctx)) {
-                        items = items.shuffled()
-                    }
-                    items = items.take(displayCount)
                     val onlyHeader = PrefsManager.isNewsOnlyHeader(ctx)
                     val headerSize = PrefsManager.getFontSizeNews(ctx).toFloat()
                     val bodySize = PrefsManager.getFontSizeNewsBody(ctx).toFloat()
