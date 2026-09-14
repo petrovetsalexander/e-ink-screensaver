@@ -391,7 +391,7 @@ object PrefsManager {
     }
 
     fun getFontSizeWeather(context: Context): Int =
-        prefs(context).getInt(KEY_FONT_SIZE_WEATHER, 16)
+        prefs(context).getInt(KEY_FONT_SIZE_WEATHER, 14)
 
     fun setFontSizeWeather(context: Context, sp: Int) {
         prefs(context).edit().putInt(KEY_FONT_SIZE_WEATHER, sp).apply()
