@@ -111,6 +111,13 @@ class ScreenSaverService : Service() {
         private const val ALARM_REQUEST_CODE = 2001
 
         const val ACTION_DATA_UPDATED = "com.eink.screensaver.ACTION_DATA_UPDATED"
+
+        /**
+         * The lock screen saying it is done: the user is back and the cycle is
+         * over. USER_PRESENT used to be the only sign of that, and it is not
+         * one on every device — see [LockScreenActivity.isHoldingPanel].
+         */
+        const val ACTION_LOCK_ENDED = "com.eink.screensaver.ACTION_LOCK_ENDED"
         private const val ACTION_FETCH_DATA = "com.eink.screensaver.ACTION_FETCH_DATA"
         private const val FETCH_REQUEST_CODE = 2002
         private const val FETCH_WAKELOCK_TIMEOUT_MS = 20_000L
@@ -153,14 +160,42 @@ class ScreenSaverService : Service() {
                     )
                 }
                 Intent.ACTION_USER_PRESENT -> {
+                    // A device with no keyguard to dismiss broadcasts this on
+                    // every wake, ours included — and it arrives before the
+                    // activity is even launched, so taking it at face value
+                    // cancelled the alarms and dropped the wake lock in the
+                    // middle of the lock cycle it had just started. Our own
+                    // wake is the whole test: a real unlock inside the same
+                    // window still reaches us as ACTION_LOCK_ENDED when the
+                    // lock screen finishes.
+                    if (isSelfWake()) {
+                        EventLog.log(
+                            EventLog.SRC_SERVICE, "USER_PRESENT",
+                            "our own wake → ignored"
+                        )
+                        return
+                    }
                     EventLog.log(EventLog.SRC_SERVICE, "USER_PRESENT")
-                    cancelClockAlarm()
-                    cancelDataFetchAlarm()
-                    releaseWakeLock()
-                    EinkCompat.restoreFrontlight(this@ScreenSaverService)
+                    onLockSessionEnded()
+                }
+                ACTION_LOCK_ENDED -> {
+                    EventLog.log(EventLog.SRC_SERVICE, "LOCK_ENDED", "the lock screen is done")
+                    onLockSessionEnded()
                 }
             }
         }
+    }
+
+    /**
+     * The user is back: stop driving the panel and give the frontlight back.
+     * Reached from USER_PRESENT and from the lock screen's own exit, because
+     * neither signal exists on every device.
+     */
+    private fun onLockSessionEnded() {
+        cancelClockAlarm()
+        cancelDataFetchAlarm()
+        releaseWakeLock()
+        EinkCompat.restoreFrontlight(this)
     }
 
     // ════════ Lifecycle ════════
@@ -442,11 +477,16 @@ class ScreenSaverService : Service() {
             // The user may have woken the phone in the meantime — never sleep on
             // them. A call that started inside the delay counts as the user being
             // here, and it is the one case where sleeping is actively harmful.
-            if (!LockScreenActivity.isActive || !keyguardManager.isDeviceLocked || isCallInProgress()) {
+            // isHoldingPanel, not isDeviceLocked: where the screen lock is
+            // None the keyguard answers false for ever, and asking it was what
+            // kept this cycle from ever sleeping — the panel stayed awake and
+            // the dashboard closed itself on top of that.
+            if (!LockScreenActivity.isHoldingPanel(keyguardManager) || isCallInProgress()) {
                 EventLog.log(
                     EventLog.SRC_SERVICE, "SLEEP_SKIP",
                     "lockActive=${LockScreenActivity.isActive} " +
-                        "locked=${keyguardManager.isDeviceLocked} call=${isCallInProgress()}"
+                        "mode=${LockScreenActivity.lockMode()} " +
+                        "locked=${keyguardManager.isKeyguardLocked} call=${isCallInProgress()}"
                 )
                 return@postDelayed
             }
@@ -737,6 +777,7 @@ class ScreenSaverService : Service() {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(ACTION_LOCK_ENDED)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(screenReceiver, filter, Context.RECEIVER_EXPORTED)
