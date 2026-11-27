@@ -14,6 +14,12 @@
         android:scaleType="fitCenter"
         android:visibility="gone" />
 
+    <ScrollView
+        android:id="@+id/moduleScroll"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:fillViewport="true">
+
     <LinearLayout
         android:id="@+id/mainContainer"
         android:layout_width="match_parent"
@@ -160,12 +166,19 @@
             android:layout_marginBottom="12dp"
             android:visibility="gone" />
 
+        <!-- The player and book occupy the same position in the module order. -->
+        <FrameLayout
+            android:id="@+id/bookSlot"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:visibility="gone">
+
         <!-- Book section -->
         <FrameLayout
             android:id="@+id/bookSection"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1"
+            android:layout_height="match_parent"
             android:clipChildren="false"
             android:clipToPadding="false"
             android:background="@drawable/section_border"
@@ -230,7 +243,10 @@
                 android:fontFamily="sans-serif" />
         </FrameLayout>
 
+            <include layout="@layout/music_panel" />
+        </FrameLayout>
     </LinearLayout>
+    </ScrollView>
 
     <!-- Missed SMS, Telegram and calls, in the corner opposite the battery and
          on the same overlay principle: each glyph appears only when its count

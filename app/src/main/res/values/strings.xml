@@ -185,4 +185,12 @@
     <string name="clock_position_title">Clock position</string>
     <string name="clock_position_left">Left</string>
     <string name="clock_position_right">Right</string>
+    <string name="music_previous">Previous track</string>
+    <string name="music_play">Play</string>
+    <string name="music_pause">Pause</string>
+    <string name="music_next">Next track</string>
+    <string name="music_position">Playback position</string>
+    <string name="music_queue">Up next</string>
+    <string name="music_playing">Now playing</string>
+    <string name="music_unlock">Tap outside the player to unlock</string>
 </resources>

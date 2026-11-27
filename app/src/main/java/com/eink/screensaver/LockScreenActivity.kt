@@ -167,6 +167,12 @@ class LockScreenActivity : AppCompatActivity() {
     private lateinit var stickersSection: LinearLayout
 
     // Book
+    private lateinit var bookSlot: FrameLayout
+    private lateinit var music: MusicPanel
+    private var tapOutsidePlayer = false
+    private var downX = 0f
+    private var downY = 0f
+    private val musicBounds = android.graphics.Rect()
     private lateinit var bookSection: FrameLayout
     private lateinit var bookCoverImage: ImageView
     private lateinit var bookTitleText: TextView
@@ -243,6 +249,8 @@ class LockScreenActivity : AppCompatActivity() {
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     EventLog.log(EventLog.SRC_LOCK, "SCREEN_OFF", "polling stopped")
+                    music.setInteractive(false)
+                    unlockPromptPending = false
                     stopUnlockPolling()
                 }
                 Intent.ACTION_SCREEN_ON -> {
@@ -250,6 +258,8 @@ class LockScreenActivity : AppCompatActivity() {
                         EventLog.SRC_LOCK, "SCREEN_ON",
                         "selfWake=${ScreenSaverService.isSelfWake()}"
                     )
+                    if (PrefsManager.isBlockBookEnabled(context)) music.connect() else music.disconnect()
+                    music.setInteractive(hasWindowFocus() && !ScreenSaverService.isSelfWake())
                     requestDisplayRefresh()
                     if (!isPreview) {
                         startUnlockPolling()
@@ -355,12 +365,44 @@ class LockScreenActivity : AppCompatActivity() {
 
         stickersSection = findViewById(R.id.stickersSection)
 
+        bookSlot = findViewById(R.id.bookSlot)
         bookSection = findViewById(R.id.bookSection)
         bookCoverImage = findViewById(R.id.bookCoverImage)
         bookTitleText = findViewById(R.id.bookTitleText)
         bookAuthorText = findViewById(R.id.bookAuthorText)
         bookAnnotationText = findViewById(R.id.bookAnnotationText)
 
+        val hint = findViewById<TextView>(R.id.unlockHintText)
+        val scroll = findViewById<View>(R.id.moduleScroll)
+        fun reserveHintSpace(playing: Boolean) {
+            val params = scroll.layoutParams as FrameLayout.LayoutParams
+            val gap = (8 * resources.displayMetrics.density).toInt()
+            val hintMargin = (hint.layoutParams as FrameLayout.LayoutParams).bottomMargin
+            val bottom = if (playing) hintMargin + hint.height + gap else 0
+            if (params.bottomMargin != bottom) {
+                params.bottomMargin = bottom
+                scroll.layoutParams = params
+            }
+        }
+        hint.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reserveHintSpace(music.visible) }
+        music = MusicPanel(findViewById(R.id.musicPanel), trackChanged = {
+            if (!isPreview && !isFinishing && !isDestroyed && isActive) {
+                ScreenSaverService.onTrackChanged?.invoke()
+            }
+        }) { playing ->
+            if (!isDestroyed && !isFinishing) {
+                val params = bookSlot.layoutParams as LinearLayout.LayoutParams
+                params.height = if (playing) LinearLayout.LayoutParams.WRAP_CONTENT else 0
+                params.weight = if (playing) 0f else 1f
+                bookSlot.layoutParams = params
+                if (playing) unlockPromptPending = false
+                reserveHintSpace(playing)
+                hint.setText(
+                    if (playing && !isPreview) R.string.music_unlock else R.string.unlock_hint
+                )
+                updateBook()
+            }
+        }
         if (isPreview) {
             // The screen is immersive with no visible navigation, so a tap has to
             // close it as well as Back.
@@ -398,6 +440,8 @@ class LockScreenActivity : AppCompatActivity() {
         super.onResume()
         Log.d(TAG, "onResume")
 
+        if (PrefsManager.isBlockBookEnabled(this)) music.connect() else music.disconnect()
+        music.setInteractive(!ScreenSaverService.isSelfWake())
         if (isPreview) {
             // isActive stays false: it is the service's guard for whether a real
             // lock screen is already up, and a preview must not suppress one.
@@ -433,6 +477,7 @@ class LockScreenActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        music.setInteractive(false)
         super.onPause()
     }
 
@@ -451,6 +496,7 @@ class LockScreenActivity : AppCompatActivity() {
     override fun onDestroy() {
         if (!isPreview) isActive = false
         window.decorView.removeCallbacks(drawRequested)
+        music.close()
         coverExecutor.shutdownNow()
         handler.removeCallbacksAndMessages(null)
         unregisterReceivers()
@@ -493,6 +539,7 @@ class LockScreenActivity : AppCompatActivity() {
             EventLog.log(EventLog.SRC_LOCK, "PROMPT_SKIP", "SCREEN_ON was our own redraw")
             return
         }
+        if (music.visible) return
         unlockPromptPending = true
         promptRetries = 0
         requestUnlockPrompt("screen_on")
@@ -573,7 +620,7 @@ class LockScreenActivity : AppCompatActivity() {
         }
         promptRetries++
         handler.postDelayed({
-            if (!isFinishing && keyguardManager.isKeyguardLocked) {
+            if (!isFinishing && unlockPromptPending && keyguardManager.isKeyguardLocked) {
                 requestUnlockPrompt("retry$promptRetries")
             }
         }, PROMPT_RETRY_MS)
@@ -590,11 +637,47 @@ class LockScreenActivity : AppCompatActivity() {
         super.onUserInteraction()
         if (isPreview) return
         ScreenSaverService.userInteracted()
-        requestUnlockPrompt("interaction")
+        if (!music.visible) {
+            unlockPromptPending = true
+            requestUnlockPrompt("interaction")
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (!::music.isInitialized) return super.dispatchTouchEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val panel = findViewById<View>(R.id.musicPanel)
+                val inside = music.visible && panel.getGlobalVisibleRect(musicBounds) &&
+                    musicBounds.contains(event.rawX.toInt(), event.rawY.toInt())
+                if (inside) unlockPromptPending = false
+                tapOutsidePlayer = (music.visible || isPreview) && !inside
+                downX = event.rawX
+                downY = event.rawY
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                if (kotlin.math.abs(event.rawX - downX) > slop || kotlin.math.abs(event.rawY - downY) > slop) {
+                    tapOutsidePlayer = false
+                }
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> tapOutsidePlayer = false
+        }
+        val handled = super.dispatchTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_UP && tapOutsidePlayer) {
+            tapOutsidePlayer = false
+            if (isPreview) finish() else {
+                unlockPromptPending = true
+                requestUnlockPrompt("interaction")
+            }
+            return true
+        }
+        return handled
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (::music.isInitialized) music.setInteractive(hasFocus && !ScreenSaverService.isSelfWake())
         if (hasFocus && unlockPromptPending) requestUnlockPrompt("focus")
     }
 
@@ -922,7 +1005,7 @@ class LockScreenActivity : AppCompatActivity() {
         "weather" -> null
         "news" -> newsSection
         "notes" -> stickersSection
-        "book" -> bookSection
+        "book" -> bookSlot
         else -> null
     }
 
@@ -1215,12 +1298,13 @@ class LockScreenActivity : AppCompatActivity() {
     }
 
     private fun updateBook() {
-        val style = BookStyle(PrefsManager.getBookmateCacheJson(this), PrefsManager.isBlockBookEnabled(this),
-            PrefsManager.isBookBackgroundEnabled(this), PrefsManager.getFontSizeBook(this).toFloat())
+        val style = BookStyle(PrefsManager.getBookmateCacheJson(this), !music.visible && PrefsManager.isBlockBookEnabled(this),
+            !music.visible && PrefsManager.isBookBackgroundEnabled(this), PrefsManager.getFontSizeBook(this).toFloat())
         if (style != renderedBook) {
             renderedBook = style
             val book = if (style.showBook || style.background) BookData.fromJson(style.json)?.takeIf { it.title.isNotBlank() } else null
             bookSection.visibility = if (book != null && style.showBook) View.VISIBLE else View.GONE
+            bookSlot.visibility = if (music.visible || bookSection.visibility == View.VISIBLE) View.VISIBLE else View.GONE
             if (book != null && style.showBook) {
                 bookTitleText.text = book.title
                 bookTitleText.textSize = style.size

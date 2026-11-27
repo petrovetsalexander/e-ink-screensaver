@@ -112,6 +112,8 @@ class ScreenSaverService : Service() {
         private const val ALARM_REQUEST_CODE = 2001
 
         const val ACTION_DATA_UPDATED = "com.eink.screensaver.ACTION_DATA_UPDATED"
+        internal var onTrackChanged: (() -> Unit)? = null
+            private set
         private const val ACTION_FETCH_DATA = "com.eink.screensaver.ACTION_FETCH_DATA"
         private const val FETCH_REQUEST_CODE = 2002
         private const val FETCH_WAKELOCK_TIMEOUT_MS = 20_000L
@@ -135,6 +137,30 @@ class ScreenSaverService : Service() {
     private var lastVendorWakeMs = 0L
     private var breakerWindowStartMs = 0L
     private var breakerWakeCount = 0
+
+    private val musicRefresh = Runnable { refreshSleepingPlayer() }
+
+    private fun refreshSleepingPlayer() {
+        handler.removeCallbacks(musicRefresh)
+        if (lockSession == null || !LockScreenActivity.isActive || powerManager.isInteractive ||
+            !keyguardManager.isDeviceLocked || !canUseVendorWake() || isCallInProgress() ||
+            !PrefsManager.isBlockBookEnabled(this) || !PrefsManager.isEnabled(this)) return
+
+        // Coalesce quick skips without spending the last wake in the breaker's window.
+        val now = SystemClock.elapsedRealtime()
+        val earliest = if (breakerWakeCount >= BREAKER_MAX_WAKES - 1)
+            maxOf(lastVendorWakeMs + MIN_VENDOR_WAKE_INTERVAL_MS, breakerWindowStartMs + BREAKER_WINDOW_MS + 1)
+        else lastVendorWakeMs + MIN_VENDOR_WAKE_INTERVAL_MS
+        if (now < earliest) {
+            handler.postDelayed(musicRefresh, earliest - now)
+            return
+        }
+        if (rateLimitAllowsVendorWake()) {
+            EventLog.log(EventLog.SRC_SERVICE, "TRACK_REFRESH")
+            acquireScreenWakeLock(true)
+            scheduleSelfSleep()
+        }
+    }
 
     /** Whether the notification currently carries the accessibility warning. */
     private var a11yWarningShown = false
@@ -184,6 +210,7 @@ class ScreenSaverService : Service() {
         createNotificationChannels()
         startForeground(NOTIFICATION_ID, buildPersistentNotification())
         registerScreenReceiver()
+        onTrackChanged = ::refreshSleepingPlayer
 
         // If the process died while the frontlight was dimmed, the panel light is
         // still off. Put it back before anything else.
@@ -235,6 +262,7 @@ class ScreenSaverService : Service() {
     override fun onDestroy() {
         endSession()
         unregisterScreenReceiver()
+        onTrackChanged = null
         EinkCompat.restoreFrontlight(this)
         Log.d(TAG, "Service destroyed")
         super.onDestroy()

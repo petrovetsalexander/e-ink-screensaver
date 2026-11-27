@@ -185,4 +185,12 @@
     <string name="clock_position_title">Положение часов</string>
     <string name="clock_position_left">Слева</string>
     <string name="clock_position_right">Справа</string>
+    <string name="music_previous">Предыдущий трек</string>
+    <string name="music_play">Воспроизвести</string>
+    <string name="music_pause">Приостановить</string>
+    <string name="music_next">Следующий трек</string>
+    <string name="music_position">Позиция воспроизведения</string>
+    <string name="music_queue">Далее</string>
+    <string name="music_playing">Сейчас играет</string>
+    <string name="music_unlock">Коснитесь экрана вне плеера для разблокировки</string>
 </resources>
