@@ -26,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import com.eink.screensaver.data.BookData
@@ -45,6 +46,7 @@ class LockScreenActivity : AppCompatActivity() {
         const val TAG = "LockScreenAct"
         const val ACTION_FINISH = "com.eink.screensaver.ACTION_FINISH_LOCKSCREEN"
         const val ACTION_UPDATE_DISPLAY = "com.eink.screensaver.ACTION_UPDATE_DISPLAY"
+        internal const val EXTRA_VENDOR_WAKE = "com.eink.screensaver.VENDOR_WAKE"
 
         /**
          * Opens the same screen as a preview from the app, so what is on show is
@@ -208,9 +210,25 @@ class LockScreenActivity : AppCompatActivity() {
         }
     }
 
+    private var lastBattery: Intent? = null
+    private var renderedCounts: NotificationCounts? = null
+    private var refreshPending = false
+    private val drawRequested = Runnable {
+        refreshPending = false
+        if (!isFinishing && !isDestroyed) refreshDisplay()
+    }
+
+    private fun requestDisplayRefresh() {
+        if (!refreshPending) {
+            refreshPending = true
+            window.decorView.postOnAnimation(drawRequested)
+        }
+    }
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
+                Intent.ACTION_BATTERY_CHANGED -> lastBattery = intent
                 Intent.ACTION_USER_PRESENT -> {
                     Log.d(TAG, "USER_PRESENT broadcast → checking")
                     if (!keyguardManager.isDeviceLocked) {
@@ -232,17 +250,19 @@ class LockScreenActivity : AppCompatActivity() {
                         EventLog.SRC_LOCK, "SCREEN_ON",
                         "selfWake=${ScreenSaverService.isSelfWake()}"
                     )
-                    refreshDisplay()
-                    startUnlockPolling()
-                    promptForUnlockIfUserWoke()
+                    requestDisplayRefresh()
+                    if (!isPreview) {
+                        startUnlockPolling()
+                        promptForUnlockIfUserWoke()
+                    }
                 }
                 ScreenSaverService.ACTION_DATA_UPDATED -> {
                     Log.d(TAG, "DATA_UPDATED → refresh display")
-                    refreshDisplay()
+                    requestDisplayRefresh()
                 }
                 ACTION_UPDATE_DISPLAY -> {
                     Log.d(TAG, "UPDATE_DISPLAY → refresh display")
-                    refreshDisplay()
+                    requestDisplayRefresh()
                 }
             }
         }
@@ -278,7 +298,7 @@ class LockScreenActivity : AppCompatActivity() {
                 // back up. When the service took the tagged wake lock the panel is
                 // already on, so asking again is both redundant and the thing that
                 // reintroduces the flash. Without that path we still need it.
-                if (!ScreenSaverService.canUseVendorWake()) {
+                if (!intent.getBooleanExtra(EXTRA_VENDOR_WAKE, false)) {
                     setTurnScreenOn(true)
                 }
             } else {
@@ -363,7 +383,7 @@ class LockScreenActivity : AppCompatActivity() {
         EventLog.log(
             EventLog.SRC_LOCK, "CREATE",
             "preview=$isPreview vendorWake=${ScreenSaverService.canUseVendorWake()} " +
-                "turnScreenOn=${!isPreview && !ScreenSaverService.canUseVendorWake()} " +
+                "turnScreenOn=${!isPreview && !intent.getBooleanExtra(EXTRA_VENDOR_WAKE, false)} " +
                 "locked=${keyguardManager.isKeyguardLocked}"
         )
     }
@@ -430,6 +450,8 @@ class LockScreenActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (!isPreview) isActive = false
+        window.decorView.removeCallbacks(drawRequested)
+        coverExecutor.shutdownNow()
         handler.removeCallbacksAndMessages(null)
         unregisterReceivers()
         EventLog.log(EventLog.SRC_LOCK, "DESTROY", "preview=$isPreview")
@@ -567,6 +589,7 @@ class LockScreenActivity : AppCompatActivity() {
     override fun onUserInteraction() {
         super.onUserInteraction()
         if (isPreview) return
+        ScreenSaverService.userInteracted()
         requestUnlockPrompt("interaction")
     }
 
@@ -629,14 +652,9 @@ class LockScreenActivity : AppCompatActivity() {
 
     // ════════ Battery ════════
 
-    /**
-     * Reads the sticky ACTION_BATTERY_CHANGED instead of registering a receiver:
-     * the panel only ever shows what the last redraw put there, so a value
-     * pulled at redraw time is exactly as fresh as the clock beside it, and
-     * nothing has to stay registered while the device sleeps.
-     */
+    /** Consume the latest sticky battery status only when the panel redraws. */
     private fun updateBattery() {
-        val status = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val status = lastBattery
         val level = status?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = status?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
         if (status == null || level < 0 || scale <= 0) {
@@ -648,7 +666,8 @@ class LockScreenActivity : AppCompatActivity() {
         val charging = status.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
 
         batteryIcon.level = percent
-        batteryText.text = if (charging) "⚡$percent%" else "$percent%"
+        val label = if (charging) "⚡$percent%" else "$percent%"
+        if (batteryText.text != label) batteryText.text = label
         batteryRow.visibility = View.VISIBLE
     }
 
@@ -664,6 +683,8 @@ class LockScreenActivity : AppCompatActivity() {
      */
     private fun updateNotifications() {
         val counts = NotificationListener.snapshot(this)
+        if (counts == renderedCounts) return
+        renderedCounts = counts
         showCount(notifSmsText, "✉", counts.sms)
         showCount(notifTelegramText, "✈", counts.telegram)
         showCount(notifCallsText, "☎", counts.missedCalls)
@@ -749,16 +770,17 @@ class LockScreenActivity : AppCompatActivity() {
             return
         }
 
-        // Portable path: flash the root view black to force a full pixel transition
-        // on the e-ink panel. Works on any e-ink device without vendor APIs.
-        root.setBackgroundColor(0xFF000000.toInt())
-        root.invalidate()
-
-        handler.postDelayed({
-            root.setBackgroundColor(0xFFFFFFFF.toInt())
-            root.invalidate()
-            updateDisplay()
-        }, EINK_FULL_REFRESH_DELAY_MS)
+        val panel = findViewById<FrameLayout>(R.id.touchInterceptor)
+        val flash = View(this).apply { setBackgroundColor(android.graphics.Color.BLACK) }
+        panel.addView(flash, FrameLayout.LayoutParams(-1, -1))
+        flash.postOnAnimation {
+            flash.postOnAnimation {
+                handler.postDelayed({
+                    panel.removeView(flash)
+                    updateDisplay()
+                }, EINK_FULL_REFRESH_DELAY_MS)
+            }
+        }
     }
 
     // ════════ Display ════════
@@ -906,6 +928,8 @@ class LockScreenActivity : AppCompatActivity() {
 
     private fun reorderModules() {
         val order = PrefsManager.getModulesOrder(this)
+        if (order == renderedOrder) return
+        renderedOrder = order
         val moduleViews = order.mapNotNull { getModuleView(it) }
 
         // Remove all module views from container
@@ -926,6 +950,8 @@ class LockScreenActivity : AppCompatActivity() {
      */
     private fun applyClockPosition() {
         val clockOnRight = PrefsManager.getClockPosition(this) == "right"
+        if (renderedClockRight == clockOnRight) return
+        renderedClockRight = clockOnRight
         val clockGravity = if (clockOnRight) Gravity.END else Gravity.START
         val weatherGravity = if (clockOnRight) Gravity.START else Gravity.END
 
@@ -976,11 +1002,13 @@ class LockScreenActivity : AppCompatActivity() {
      * from — a fresh fetch, or the first draw of this lock cycle.
      */
     private fun pickNewsToShow(json: String, displayCount: Int): List<NewsItem> {
-        if (json == newsSelectionSource && displayCount == newsSelectionCount) {
+        val shuffle = PrefsManager.isNewsShuffle(this)
+        if (json == newsSelectionSource && displayCount == newsSelectionCount && shuffle == previousShuffle) {
             return newsSelection
         }
         var items = NewsFetcher.itemsFromJson(json)
-        if (PrefsManager.isNewsShuffle(this)) {
+        previousShuffle = shuffle
+        if (shuffle) {
             items = items.shuffled()
         }
         newsSelection = items.take(displayCount)
@@ -988,6 +1016,26 @@ class LockScreenActivity : AppCompatActivity() {
         newsSelectionCount = displayCount
         return newsSelection
     }
+
+    private var previousShuffle = false
+    private var renderedOrder: List<String>? = null
+    private var renderedClockRight: Boolean? = null
+    private data class WeatherStyle(val json: String, val size: Float)
+    private data class NewsStyle(val json: String, val count: Int, val shuffle: Boolean,
+                                val onlyHeader: Boolean, val titleSize: Float, val bodySize: Float)
+    private data class NotesStyle(val json: String, val columns: Int, val size: Float)
+    private data class BookStyle(val json: String, val showBook: Boolean, val background: Boolean, val size: Float)
+    private var renderedWeather: WeatherStyle? = null
+    private var renderedNews: NewsStyle? = null
+    private var renderedNotes: NotesStyle? = null
+    private var renderedBook: BookStyle? = null
+    private val coverExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var coverTask: java.util.concurrent.Future<*>? = null
+    private data class CoverRequest(val url: String, val width: Int, val height: Int)
+    private var coverRequest: CoverRequest? = null
+    private var currentCover: android.graphics.Bitmap? = null
+    private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val dateFormat = SimpleDateFormat("dd.MM.yyyy, EEEE", Locale("ru"))
 
     private fun updateDisplay() {
         val now = Date()
@@ -1001,8 +1049,9 @@ class LockScreenActivity : AppCompatActivity() {
 
         // Clock
         if (PrefsManager.isBlockClockEnabled(ctx)) {
-            val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
-            clockText.text = timeFormat.format(now)
+            timeFormat.timeZone = java.util.TimeZone.getDefault()
+            val time = timeFormat.format(now)
+            if (clockText.text != time) clockText.text = time
             clockText.textSize = PrefsManager.getFontSizeClock(ctx).toFloat()
             clockText.visibility = View.VISIBLE
         } else {
@@ -1015,48 +1064,55 @@ class LockScreenActivity : AppCompatActivity() {
 
         // Date
         if (PrefsManager.isBlockClockEnabled(ctx) && PrefsManager.isShowDate(ctx)) {
-            val dateFormat = SimpleDateFormat("dd.MM.yyyy, EEEE", Locale("ru"))
-            dateText.text = dateFormat.format(now)
+            dateFormat.timeZone = timeFormat.timeZone
+            val date = dateFormat.format(now)
+            if (dateText.text != date) dateText.text = date
             dateText.visibility = View.VISIBLE
         } else {
             dateText.visibility = View.GONE
         }
 
-        // Weather
-        if (PrefsManager.isBlockWeatherEnabled(ctx)) {
-            val weatherJson = PrefsManager.getWeatherCacheJson(ctx)
-            if (weatherJson.isNotBlank()) {
-                val weather = WeatherData.fromJson(weatherJson)
-                if (weather != null) {
-                    val weatherFontSize = PrefsManager.getFontSizeWeather(ctx).toFloat()
-                    val icon = weatherIconForCode(weather.currentIcon, weather.currentDesc, weather.currentIsDay)
-                    val tempSign = if (weather.currentTemp > 0) "+" else ""
-                    // The summary sits beside the clock now, so it drops the long
-                    // description \u2014 that line would push the row off the screen.
-                    weatherCurrentText.text = "$icon ${tempSign}${weather.currentTemp}\u00B0C"
-                    weatherCurrentText.textSize = weatherFontSize
+        updateWeather()
+        updateNews()
+        updateNotes()
+        updateBook()
+    }
 
-                    val daySign = if (weather.dayTemp > 0) "+" else ""
-                    val nightSign = if (weather.nightTemp > 0) "+" else ""
-                    weatherDayNightText.text = "\u2600\uFE0F ${daySign}${weather.dayTemp}\u00B0 / \uD83C\uDF19 ${nightSign}${weather.nightTemp}\u00B0"
-                    weatherDayNightText.textSize = weatherFontSize - 3f
-                    weatherSummary.visibility = View.VISIBLE
+    private fun updateWeather() {
+        val style = WeatherStyle(if (PrefsManager.isBlockWeatherEnabled(this)) PrefsManager.getWeatherCacheJson(this) else "",
+            PrefsManager.getFontSizeWeather(this).toFloat())
+        if (style == renderedWeather) return
+        renderedWeather = style
+        val weatherJson = style.json
+        if (weatherJson.isNotBlank()) {
+            val weather = WeatherData.fromJson(weatherJson)
+            if (weather != null) {
+                val weatherFontSize = style.size
+                val icon = weatherIconForCode(weather.currentIcon, weather.currentDesc, weather.currentIsDay)
+                val tempSign = if (weather.currentTemp > 0) "+" else ""
+                // The summary sits beside the clock now, so it drops the long
+                // description \u2014 that line would push the row off the screen.
+                weatherCurrentText.text = "$icon ${tempSign}${weather.currentTemp}\u00B0C"
+                weatherCurrentText.textSize = weatherFontSize
 
-                    // Deliberately much smaller than the summary: four slots with
-                    // an icon and a precipitation column each have to fit the
-                    // corner beside the clock.
-                    val slotSize = (weatherFontSize - 6f).coerceIn(7f, 10f)
-                    weatherForecastRow.removeAllViews()
-                    if (weather.forecast.isNotEmpty()) {
-                        for (item in weather.forecast) {
-                            weatherForecastRow.addView(buildForecastSlot(item, slotSize))
-                        }
-                        weatherForecastRow.visibility = View.VISIBLE
-                    } else {
-                        weatherForecastRow.visibility = View.GONE
+                val daySign = if (weather.dayTemp > 0) "+" else ""
+                val nightSign = if (weather.nightTemp > 0) "+" else ""
+                weatherDayNightText.text = "\u2600\uFE0F ${daySign}${weather.dayTemp}\u00B0 / \uD83C\uDF19 ${nightSign}${weather.nightTemp}\u00B0"
+                weatherDayNightText.textSize = weatherFontSize - 3f
+                weatherSummary.visibility = View.VISIBLE
+
+                // Deliberately much smaller than the summary: four slots with
+                // an icon and a precipitation column each have to fit the
+                // corner beside the clock.
+                val slotSize = (weatherFontSize - 6f).coerceIn(7f, 10f)
+                weatherForecastRow.removeAllViews()
+                if (weather.forecast.isNotEmpty()) {
+                    for (item in weather.forecast) {
+                        weatherForecastRow.addView(buildForecastSlot(item, slotSize))
                     }
+                    weatherForecastRow.visibility = View.VISIBLE
                 } else {
-                    weatherSummary.visibility = View.GONE
+                    weatherForecastRow.visibility = View.GONE
                 }
             } else {
                 weatherSummary.visibility = View.GONE
@@ -1064,154 +1120,149 @@ class LockScreenActivity : AppCompatActivity() {
         } else {
             weatherSummary.visibility = View.GONE
         }
+    }
 
-        // News
-        if (PrefsManager.isBlockNewsEnabled(ctx)) {
-            val newsJson = PrefsManager.getNewsCacheJson(ctx)
-            if (newsJson.isNotBlank()) {
-                val items = pickNewsToShow(newsJson, PrefsManager.getNewsDisplayCount(ctx))
-                if (items.isNotEmpty()) {
-                    val onlyHeader = PrefsManager.isNewsOnlyHeader(ctx)
-                    val headerSize = PrefsManager.getFontSizeNews(ctx).toFloat()
-                    val bodySize = PrefsManager.getFontSizeNewsBody(ctx).toFloat()
-                    if (onlyHeader) {
-                        newsText.text = items.joinToString("\n") { "\u2022 ${it.title}" }
-                        newsText.textSize = headerSize
-                    } else {
-                        val sb = android.text.SpannableStringBuilder()
-                        for ((i, item) in items.withIndex()) {
-                            if (i > 0) sb.append("\n\n")
-                            val titleStart = sb.length
-                            sb.append("\u2022 ${item.title}")
-                            sb.setSpan(
-                                android.text.style.RelativeSizeSpan(headerSize / bodySize),
-                                titleStart, sb.length,
-                                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                            )
-                            sb.setSpan(
-                                android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
-                                titleStart, sb.length,
-                                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                            )
-                            if (item.body.isNotBlank()) {
-                                sb.append("\n")
-                                sb.append(item.body)
-                            }
-                        }
-                        newsText.text = sb
-                        newsText.textSize = bodySize
-                    }
-                    newsSection.visibility = View.VISIBLE
+    private fun updateNews() {
+        val style = NewsStyle(if (PrefsManager.isBlockNewsEnabled(this)) PrefsManager.getNewsCacheJson(this) else "",
+            PrefsManager.getNewsDisplayCount(this), PrefsManager.isNewsShuffle(this), PrefsManager.isNewsOnlyHeader(this),
+            PrefsManager.getFontSizeNews(this).toFloat(), PrefsManager.getFontSizeNewsBody(this).toFloat())
+        if (style == renderedNews) return
+        renderedNews = style
+        val newsJson = style.json
+        if (newsJson.isNotBlank()) {
+            val items = pickNewsToShow(newsJson, style.count)
+            if (items.isNotEmpty()) {
+                val onlyHeader = style.onlyHeader
+                val headerSize = style.titleSize
+                val bodySize = style.bodySize
+                if (onlyHeader) {
+                    newsText.text = items.joinToString("\n") { "\u2022 ${it.title}" }
+                    newsText.textSize = headerSize
                 } else {
-                    newsSection.visibility = View.GONE
+                    val sb = android.text.SpannableStringBuilder()
+                    for ((i, item) in items.withIndex()) {
+                        if (i > 0) sb.append("\n\n")
+                        val titleStart = sb.length
+                        sb.append("\u2022 ${item.title}")
+                        sb.setSpan(
+                            android.text.style.RelativeSizeSpan(headerSize / bodySize),
+                            titleStart, sb.length,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                        sb.setSpan(
+                            android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                            titleStart, sb.length,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                        if (item.body.isNotBlank()) {
+                            sb.append("\n")
+                            sb.append(item.body)
+                        }
+                    }
+                    newsText.text = sb
+                    newsText.textSize = bodySize
                 }
+                newsSection.visibility = View.VISIBLE
             } else {
                 newsSection.visibility = View.GONE
             }
         } else {
             newsSection.visibility = View.GONE
         }
+    }
 
-        // Stickers (two-column grid)
-        if (PrefsManager.isBlockNotesEnabled(ctx)) {
-            try {
-                val stickersJson = PrefsManager.getStickersJson(ctx)
-                val allStickers = JSONArray(stickersJson)
-                val visibleStickers = (0 until allStickers.length())
-                    .map { allStickers.getJSONObject(it) }
-                    .filter { it.optBoolean("visible", true) }
+    private fun updateNotes() {
+        val ctx = this
+        val style = NotesStyle(if (PrefsManager.isBlockNotesEnabled(ctx)) PrefsManager.getStickersJson(ctx) else "[]",
+            PrefsManager.getNotesColumns(ctx).coerceIn(1, 3), PrefsManager.getFontSizeNotes(ctx).toFloat())
+        if (style == renderedNotes) return
+        renderedNotes = style
+        try {
+            val stickersJson = style.json
+            val allStickers = JSONArray(stickersJson)
+            val visibleStickers = (0 until allStickers.length())
+                .map { allStickers.getJSONObject(it) }
+                .filter { it.optBoolean("visible", true) }
 
-                if (visibleStickers.isNotEmpty()) {
-                    stickersSection.removeAllViews()
-                    val columns = PrefsManager.getNotesColumns(ctx).coerceIn(1, 3)
-                    val notesFontSize = PrefsManager.getFontSizeNotes(ctx).toFloat()
-                    for (i in visibleStickers.indices step columns) {
-                        val row = LinearLayout(ctx).apply {
-                            orientation = LinearLayout.HORIZONTAL
-                            layoutParams = LinearLayout.LayoutParams(
-                                LinearLayout.LayoutParams.MATCH_PARENT,
-                                LinearLayout.LayoutParams.WRAP_CONTENT
-                            ).apply { bottomMargin = 8 }
-                        }
-                        for (col in 0 until columns) {
-                            if (i + col < visibleStickers.size) {
-                                row.addView(buildStickerView(visibleStickers[i + col], notesFontSize))
-                            } else {
-                                row.addView(View(ctx), LinearLayout.LayoutParams(0, 0, 1f))
-                            }
-                        }
-                        stickersSection.addView(row)
+            if (visibleStickers.isNotEmpty()) {
+                stickersSection.removeAllViews()
+                val columns = style.columns
+                val notesFontSize = style.size
+                for (i in visibleStickers.indices step columns) {
+                    val row = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = 8 }
                     }
-                    stickersSection.visibility = View.VISIBLE
-                } else {
-                    stickersSection.visibility = View.GONE
+                    for (col in 0 until columns) {
+                        if (i + col < visibleStickers.size) {
+                            row.addView(buildStickerView(visibleStickers[i + col], notesFontSize))
+                        } else {
+                            row.addView(View(ctx), LinearLayout.LayoutParams(0, 0, 1f))
+                        }
+                    }
+                    stickersSection.addView(row)
                 }
-            } catch (e: Exception) {
+                stickersSection.visibility = View.VISIBLE
+            } else {
                 stickersSection.visibility = View.GONE
             }
-        } else {
+        } catch (e: Exception) {
             stickersSection.visibility = View.GONE
         }
+    }
 
-        // Book
-        val bookBackgroundEnabled = PrefsManager.isBookBackgroundEnabled(ctx)
-        if (PrefsManager.isBlockBookEnabled(ctx) || bookBackgroundEnabled) {
-            val bookJson = PrefsManager.getBookmateCacheJson(ctx)
-            if (bookJson.isNotBlank()) {
-                val book = BookData.fromJson(bookJson)
-                if (book != null && book.title.isNotBlank()) {
-                    if (PrefsManager.isBlockBookEnabled(ctx)) {
-                        val bookFontSize = PrefsManager.getFontSizeBook(ctx).toFloat()
-                        bookTitleText.text = book.title
-                        bookTitleText.textSize = bookFontSize
-                        bookAuthorText.text = book.author
-                        bookAuthorText.textSize = (bookFontSize - 1f).coerceAtLeast(8f)
-                        bookAnnotationText.text = book.annotation
-                        bookAnnotationText.textSize = (bookFontSize - 2f).coerceAtLeast(8f)
-                        bookSection.visibility = View.VISIBLE
-                    } else {
-                        bookSection.visibility = View.GONE
-                    }
-
-                    // Load cover on background thread (try cache first, then download)
-                    if (book.coverUrl.isNotBlank()) {
-                        kotlin.concurrent.thread {
-                            var bitmap = ImageCache.getCachedBitmap(ctx, book.coverUrl)
-                            if (bitmap == null) {
-                                bitmap = ImageCache.downloadAndCache(ctx, book.coverUrl)
-                            }
-                            if (bitmap != null) {
-                                val bmp = bitmap
-                                handler.post {
-                                    if (PrefsManager.isBlockBookEnabled(ctx)) {
-                                        bookCoverImage.setImageBitmap(bmp)
-                                        bookCoverImage.visibility = View.VISIBLE
-                                    }
-                                    if (bookBackgroundEnabled) {
-                                        backgroundImage.setImageBitmap(bmp)
-                                        backgroundImage.visibility = View.VISIBLE
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        bookCoverImage.visibility = View.GONE
-                        backgroundImage.visibility = View.GONE
-                    }
-                } else {
-                    bookSection.visibility = View.GONE
-                    backgroundImage.visibility = View.GONE
-                }
-            } else {
-                bookSection.visibility = View.GONE
-                backgroundImage.visibility = View.GONE
+    private fun updateBook() {
+        val style = BookStyle(PrefsManager.getBookmateCacheJson(this), PrefsManager.isBlockBookEnabled(this),
+            PrefsManager.isBookBackgroundEnabled(this), PrefsManager.getFontSizeBook(this).toFloat())
+        if (style != renderedBook) {
+            renderedBook = style
+            val book = if (style.showBook || style.background) BookData.fromJson(style.json)?.takeIf { it.title.isNotBlank() } else null
+            bookSection.visibility = if (book != null && style.showBook) View.VISIBLE else View.GONE
+            if (book != null && style.showBook) {
+                bookTitleText.text = book.title
+                bookTitleText.textSize = style.size
+                bookAuthorText.text = book.author
+                bookAuthorText.textSize = (style.size - 1f).coerceAtLeast(8f)
+                bookAnnotationText.text = book.annotation
+                bookAnnotationText.textSize = (style.size - 2f).coerceAtLeast(8f)
             }
-        } else {
-            bookSection.visibility = View.GONE
-            backgroundImage.visibility = View.GONE
+            val metrics = resources.displayMetrics
+            val width = if (style.background) metrics.widthPixels else bookCoverImage.layoutParams.width
+            val height = if (style.background) metrics.heightPixels else width * 2
+            val request = book?.coverUrl?.takeIf { it.isNotBlank() }?.let {
+                CoverRequest(it, width.coerceAtLeast(1), height.coerceAtLeast(1))
+            }
+            if (request != coverRequest) {
+                coverTask?.cancel(true)
+                coverTask = null
+                coverRequest = request
+                currentCover = null
+            }
+            showCover()
         }
+        val request = coverRequest ?: return
+        if (currentCover != null || coverTask != null) return
+        val ctx = applicationContext
+        coverTask = coverExecutor.submit {
+            val bitmap = ImageCache.load(ctx, request.url, request.width, request.height)
+            handler.post {
+                if (coverRequest !== request || isDestroyed || isFinishing) return@post
+                coverTask = null
+                currentCover = bitmap
+                showCover()
+            }
+        }
+    }
 
-        Log.d(TAG, "Display updated: ${clockText.text}")
+    private fun showCover() {
+        val style = renderedBook ?: return
+        bookCoverImage.setImageBitmap(if (style.showBook) currentCover else null)
+        backgroundImage.setImageBitmap(if (style.background) currentCover else null)
+        bookCoverImage.visibility = if (style.showBook && currentCover != null) View.VISIBLE else View.GONE
+        backgroundImage.visibility = if (style.background && currentCover != null) View.VISIBLE else View.GONE
     }
 
     // ════════ Sticker view builder ════════
@@ -1273,22 +1324,27 @@ class LockScreenActivity : AppCompatActivity() {
 
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private fun registerReceivers() {
-        val filter = IntentFilter().apply {
+        val system = IntentFilter().apply {
             addAction(Intent.ACTION_USER_PRESENT)
-            addAction(ACTION_FINISH)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        system.addAction(Intent.ACTION_BATTERY_CHANGED)
+        lastBattery = ContextCompat.registerReceiver(this, receiver, system, ContextCompat.RECEIVER_EXPORTED)
+        val internal = IntentFilter().apply {
+            addAction(ACTION_FINISH)
             addAction(ScreenSaverService.ACTION_DATA_UPDATED)
             addAction(ACTION_UPDATE_DISPLAY)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
-        } else {
-            registerReceiver(receiver, filter)
-        }
+        ContextCompat.registerReceiver(this, internalReceiver, internal, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    private val internalReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = receiver.onReceive(context, intent)
     }
 
     private fun unregisterReceivers() {
-        try { unregisterReceiver(receiver) } catch (_: Exception) {}
+        unregisterReceiver(receiver)
+        unregisterReceiver(internalReceiver)
     }
 }

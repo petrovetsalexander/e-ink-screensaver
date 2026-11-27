@@ -106,24 +106,33 @@ object WeatherFetcher {
 
     private const val TAG = "WeatherFetcher"
 
+    private data class Coordinates(val city: String, val latitude: Double, val longitude: Double)
+    @Volatile private var coordinates: Coordinates? = null
+
+    private fun locate(city: String): Coordinates? {
+        coordinates?.takeIf { it.city == city }?.let { return it }
+        val geoJson = NetworkFetcher.fetchString(
+            "https://geocoding-api.open-meteo.com/v1/search" +
+                "?name=" + URLEncoder.encode(city, "UTF-8") + "&count=1&language=ru&format=json"
+        ) ?: return null
+        val results = JSONObject(geoJson).optJSONArray("results")
+        if (results == null || results.length() == 0) {
+            Log.w(TAG, "City not found: $city")
+            return null
+        }
+        val place = results.getJSONObject(0)
+        return Coordinates(city, place.getDouble("latitude"), place.getDouble("longitude")).also { coordinates = it }
+    }
+
     /**
      * @param stepHours spacing between forecast slots, 1-6
      * @param slotCount how many slots to keep, 0-4
      */
     fun fetch(city: String, stepHours: Int, slotCount: Int): WeatherData? {
         return try {
-            val geoJson = NetworkFetcher.fetchString(
-                "https://geocoding-api.open-meteo.com/v1/search" +
-                    "?name=" + URLEncoder.encode(city, "UTF-8") + "&count=1&language=ru&format=json"
-            ) ?: return null
-            val results = JSONObject(geoJson).optJSONArray("results")
-            if (results == null || results.length() == 0) {
-                Log.w(TAG, "City not found: $city")
-                return null
-            }
-            val place = results.getJSONObject(0)
-            val lat = place.getDouble("latitude")
-            val lon = place.getDouble("longitude")
+            val location = locate(city) ?: return null
+            val lat = location.latitude
+            val lon = location.longitude
 
             val json = NetworkFetcher.fetchString(
                 "https://api.open-meteo.com/v1/forecast" +

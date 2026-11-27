@@ -49,23 +49,8 @@ class NotificationListener : NotificationListenerService() {
             "com.samsung.android.messaging"
         )
 
-        @Volatile
-        private var instance: NotificationListener? = null
-
-        /**
-         * What to draw. Recounted from the live service when it is bound, so a
-         * notification dismissed on another device is not left on the panel;
-         * otherwise the last count the service wrote, which is what the screen
-         * was showing anyway.
-         */
-        fun snapshot(context: Context): NotificationCounts {
-            val live = instance?.count()
-            if (live != null) {
-                PrefsManager.setNotificationCounts(context, live)
-                return live
-            }
-            return PrefsManager.getNotificationCounts(context)
-        }
+        /** SharedPreferences keeps the listener's last published counts in process memory. */
+        fun snapshot(context: Context): NotificationCounts = PrefsManager.getNotificationCounts(context)
 
         /**
          * Whether the user has granted notification access. For the settings
@@ -84,13 +69,11 @@ class NotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
-        instance = this
         Log.d(TAG, "connected")
         persist()
     }
 
     override fun onListenerDisconnected() {
-        instance = null
         Log.d(TAG, "disconnected")
         super.onListenerDisconnected()
     }
@@ -101,7 +84,7 @@ class NotificationListener : NotificationListenerService() {
 
     private fun persist() {
         val counts = count() ?: return
-        PrefsManager.setNotificationCounts(this, counts)
+        if (counts != PrefsManager.getNotificationCounts(this)) PrefsManager.setNotificationCounts(this, counts)
     }
 
     /** Null when the service is bound but the system refuses the query. */

@@ -46,13 +46,18 @@ android {
         viewBinding = false
     }
 
+    testOptions.unitTests.isIncludeAndroidResources = true
+
     lint {
         warningsAsErrors = false
-        abortOnError = false
+        abortOnError = true
     }
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.robolectric:robolectric:4.14.1")
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.material)

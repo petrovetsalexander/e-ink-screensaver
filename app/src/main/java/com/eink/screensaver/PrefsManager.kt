@@ -149,8 +149,11 @@ object PrefsManager {
     fun getWeatherCity(context: Context): String =
         prefs(context).getString(KEY_WEATHER_CITY, "") ?: ""
 
+    @Synchronized
     fun setWeatherCity(context: Context, city: String) {
-        prefs(context).edit().putString(KEY_WEATHER_CITY, city).apply()
+        if (getWeatherCity(context) == city) return
+        prefs(context).edit().putString(KEY_WEATHER_CITY, city)
+            .remove(KEY_WEATHER_CACHE_JSON).remove(KEY_WEATHER_CACHE_TIME_MS).apply()
     }
 
     fun getWeatherIntervalMin(context: Context): Int =
@@ -175,22 +178,28 @@ object PrefsManager {
 
     fun isWeatherEnabled(context: Context): Boolean =
         // Open-Meteo needs no API key; the city is the only requirement now.
-        getWeatherCity(context).isNotBlank()
+        isBlockWeatherEnabled(context) && getWeatherCity(context).isNotBlank()
 
     /** Hours between forecast slots, 1-6. Open-Meteo is hourly, so any value is real. */
     fun getWeatherStepHours(context: Context): Int =
         prefs(context).getInt(KEY_WEATHER_STEP_HOURS, 1)
 
+    @Synchronized
     fun setWeatherStepHours(context: Context, hours: Int) {
-        prefs(context).edit().putInt(KEY_WEATHER_STEP_HOURS, hours.coerceIn(1, 6)).apply()
+        if (getWeatherStepHours(context) == hours.coerceIn(1, 6)) return
+        prefs(context).edit().putInt(KEY_WEATHER_STEP_HOURS, hours.coerceIn(1, 6))
+            .remove(KEY_WEATHER_CACHE_JSON).remove(KEY_WEATHER_CACHE_TIME_MS).apply()
     }
 
     /** How many forecast slots to draw, 0-4. Zero hides the strip. */
     fun getWeatherSlots(context: Context): Int =
         prefs(context).getInt(KEY_WEATHER_SLOTS, 4)
 
+    @Synchronized
     fun setWeatherSlots(context: Context, count: Int) {
-        prefs(context).edit().putInt(KEY_WEATHER_SLOTS, count.coerceIn(0, 4)).apply()
+        if (getWeatherSlots(context) == count.coerceIn(0, 4)) return
+        prefs(context).edit().putInt(KEY_WEATHER_SLOTS, count.coerceIn(0, 4))
+            .remove(KEY_WEATHER_CACHE_JSON).remove(KEY_WEATHER_CACHE_TIME_MS).apply()
     }
 
     // ════════ News ════════
@@ -198,8 +207,11 @@ object PrefsManager {
     fun getNewsRssUrl(context: Context): String =
         prefs(context).getString(KEY_NEWS_RSS_URL, "https://rssexport.rbc.ru/rbcnews/news/30/full.rss") ?: "https://rssexport.rbc.ru/rbcnews/news/30/full.rss"
 
+    @Synchronized
     fun setNewsRssUrl(context: Context, url: String) {
-        prefs(context).edit().putString(KEY_NEWS_RSS_URL, url).apply()
+        if (getNewsRssUrl(context) == url) return
+        prefs(context).edit().putString(KEY_NEWS_RSS_URL, url)
+            .remove(KEY_NEWS_CACHE_JSON).remove(KEY_NEWS_CACHE_TIME_MS).apply()
     }
 
     fun getNewsIntervalMin(context: Context): Int =
@@ -223,7 +235,7 @@ object PrefsManager {
     }
 
     fun isNewsEnabled(context: Context): Boolean =
-        getNewsRssUrl(context).isNotBlank()
+        isBlockNewsEnabled(context) && getNewsRssUrl(context).isNotBlank()
 
     fun getNewsDisplayCount(context: Context): Int =
         prefs(context).getInt(KEY_NEWS_DISPLAY_COUNT, 5)
@@ -235,8 +247,11 @@ object PrefsManager {
     fun getNewsDownloadCount(context: Context): Int =
         prefs(context).getInt(KEY_NEWS_DOWNLOAD_COUNT, 5)
 
+    @Synchronized
     fun setNewsDownloadCount(context: Context, count: Int) {
-        prefs(context).edit().putInt(KEY_NEWS_DOWNLOAD_COUNT, count.coerceIn(1, 30)).apply()
+        if (getNewsDownloadCount(context) == count.coerceIn(1, 30)) return
+        prefs(context).edit().putInt(KEY_NEWS_DOWNLOAD_COUNT, count.coerceIn(1, 30))
+            .remove(KEY_NEWS_CACHE_JSON).remove(KEY_NEWS_CACHE_TIME_MS).apply()
     }
 
     fun isNewsShuffle(context: Context): Boolean =
@@ -263,8 +278,11 @@ object PrefsManager {
     fun getNewsBodyTags(context: Context): String =
         prefs(context).getString(KEY_NEWS_BODY_TAGS, DEFAULT_NEWS_BODY_TAGS) ?: DEFAULT_NEWS_BODY_TAGS
 
+    @Synchronized
     fun setNewsBodyTags(context: Context, tags: String) {
-        prefs(context).edit().putString(KEY_NEWS_BODY_TAGS, tags).apply()
+        if (getNewsBodyTags(context) == tags) return
+        prefs(context).edit().putString(KEY_NEWS_BODY_TAGS, tags)
+            .remove(KEY_NEWS_CACHE_JSON).remove(KEY_NEWS_CACHE_TIME_MS).apply()
     }
 
     fun getNewsBodyTagList(context: Context): List<String> =
@@ -317,8 +335,11 @@ object PrefsManager {
     fun getBookmateUserId(context: Context): String =
         prefs(context).getString(KEY_BOOKMATE_USER_ID, "b1234567890") ?: "b1234567890"
 
+    @Synchronized
     fun setBookmateUserId(context: Context, id: String) {
-        prefs(context).edit().putString(KEY_BOOKMATE_USER_ID, id).apply()
+        if (getBookmateUserId(context) == id) return
+        prefs(context).edit().putString(KEY_BOOKMATE_USER_ID, id)
+            .remove(KEY_BOOKMATE_CACHE_JSON).remove(KEY_BOOKMATE_CACHE_TIME_MS).apply()
     }
 
     fun getBookmateCacheJson(context: Context): String =
@@ -335,7 +356,7 @@ object PrefsManager {
     }
 
     fun isBookmateEnabled(context: Context): Boolean =
-        getBookmateUserId(context).isNotBlank()
+        (isBlockBookEnabled(context) || isBookBackgroundEnabled(context)) && getBookmateUserId(context).isNotBlank()
 
     // ════════ Module toggles ════════
 

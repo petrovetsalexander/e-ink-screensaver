@@ -61,7 +61,6 @@ class BookSettingsActivity : AppCompatActivity() {
         val entered = etUserId.text.toString().trim()
         if (entered != PrefsManager.getBookmateUserId(this)) {
             PrefsManager.setBookmateUserId(this, entered)
-            PrefsManager.setBookmateCache(this, "")
         }
     }
 }

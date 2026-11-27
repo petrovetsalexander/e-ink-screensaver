@@ -2,8 +2,6 @@ package com.eink.screensaver
 
 import android.content.Intent
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.Gravity
 import android.widget.Button
 import android.widget.CheckBox
@@ -14,10 +12,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import com.eink.screensaver.data.BookmateFetcher
-import com.eink.screensaver.data.ImageCache
-import com.eink.screensaver.data.NewsFetcher
-import com.eink.screensaver.data.WeatherFetcher
+import com.eink.screensaver.data.DataSync
 import com.eink.screensaver.settings.SettingsActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,7 +30,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var visibilityDivider: android.view.View
     private lateinit var tvVisibilityTitle: TextView
     private lateinit var visibilityContainer: LinearLayout
-    private val handler = Handler(Looper.getMainLooper())
 
     private var stickers = JSONArray()
     private var selectedStickerIndex = -1
@@ -85,69 +79,12 @@ class MainActivity : AppCompatActivity() {
     private fun performSync() {
         btnSync.isEnabled = false
         Toast.makeText(this, R.string.syncing, Toast.LENGTH_SHORT).show()
-        val ctx = applicationContext
-        kotlin.concurrent.thread {
-            val results = mutableListOf<String>()
-
-            // Weather
-            val city = PrefsManager.getWeatherCity(ctx)
-            if (city.isNotBlank()) {
-                val weather = WeatherFetcher.fetch(
-                    city,
-                    PrefsManager.getWeatherStepHours(ctx),
-                    PrefsManager.getWeatherSlots(ctx)
-                )
-                if (weather != null) {
-                    PrefsManager.setWeatherCache(ctx, weather.toJson())
-                    results.add(getString(R.string.weather_ok))
-                } else {
-                    results.add(getString(R.string.weather_fail))
-                }
-            }
-
-            // News
-            val rssUrl = PrefsManager.getNewsRssUrl(ctx)
-            if (rssUrl.isNotBlank()) {
-                val downloadCount = PrefsManager.getNewsDownloadCount(ctx)
-                val bodyTags = PrefsManager.getNewsBodyTagList(ctx)
-                val items = NewsFetcher.fetch(rssUrl, downloadCount, bodyTags)
-                if (items != null && items.isNotEmpty()) {
-                    PrefsManager.setNewsCache(ctx, NewsFetcher.itemsToJson(items))
-                    results.add(getString(R.string.news_ok))
-                } else {
-                    results.add(getString(R.string.news_fail))
-                }
-            }
-
-            // Bookmate
-            val userId = PrefsManager.getBookmateUserId(ctx)
-            if (userId.isNotBlank()) {
-                val book = BookmateFetcher.fetch(userId)
-                if (book != null) {
-                    PrefsManager.setBookmateCache(ctx, book.toJson())
-                    results.add(getString(R.string.book_ok))
-                    if (book.coverUrl.isNotBlank()) {
-                        val bitmap = ImageCache.downloadAndCache(ctx, book.coverUrl)
-                        if (bitmap != null) {
-                            results.add(getString(R.string.cover_ok))
-                        } else {
-                            results.add(getString(R.string.cover_fail))
-                        }
-                    }
-                } else {
-                    results.add(getString(R.string.book_fail))
-                }
-            }
-
-            val message = if (results.isEmpty()) {
-                getString(R.string.no_configured_sources)
-            } else {
-                results.joinToString(", ")
-            }
-
-            handler.post {
+        DataSync.start(applicationContext, manual = true) { results ->
+            if (!isDestroyed && !isFinishing) {
                 btnSync.isEnabled = true
-                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                val message = results.joinToString(", ") { getString(it) }
+                    .ifEmpty { getString(R.string.no_configured_sources) }
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             }
         }
     }

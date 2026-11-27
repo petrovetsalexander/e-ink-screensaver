@@ -21,10 +21,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
-import com.eink.screensaver.data.BookmateFetcher
-import com.eink.screensaver.data.ImageCache
-import com.eink.screensaver.data.NewsFetcher
-import com.eink.screensaver.data.WeatherFetcher
+import com.eink.screensaver.data.DataSync
 import com.eink.screensaver.settings.SettingsActivity
 
 class ScreenSaverService : Service() {
@@ -59,8 +56,7 @@ class ScreenSaverService : Service() {
          */
         private const val WAKE_TAG_NO_BACKLIGHT = "com.xrz.screensaver"
 
-        /** How long after our own sleep an incoming SCREEN_OFF is still ours. */
-        private const val SELF_SLEEP_GRACE_MS = 4_000L
+        private val vendorCycle = VendorWakeCycle()
 
         /** Time given to the panel to take the drawing before we sleep again. */
         private const val DRAW_SETTLE_MS = 900L
@@ -98,7 +94,12 @@ class ScreenSaverService : Service() {
 
         private const val SELF_WAKE_WINDOW_MS = 3_000L
 
-        fun markSelfWake() {
+        internal fun userInteracted() {
+            selfWakeUntilMs = 0
+            vendorCycle.finish()
+        }
+
+        private fun markSelfWake() {
             selfWakeUntilMs = SystemClock.elapsedRealtime() + SELF_WAKE_WINDOW_MS
         }
 
@@ -114,7 +115,7 @@ class ScreenSaverService : Service() {
         private const val ACTION_FETCH_DATA = "com.eink.screensaver.ACTION_FETCH_DATA"
         private const val FETCH_REQUEST_CODE = 2002
         private const val FETCH_WAKELOCK_TIMEOUT_MS = 20_000L
-        private const val BOOKMATE_INTERVAL_MIN = 60
+
     }
 
     private lateinit var powerManager: PowerManager
@@ -127,8 +128,10 @@ class ScreenSaverService : Service() {
     private var fetchWakeLock: PowerManager.WakeLock? = null
 
     // ── Interlock for the vendor wake path ──
-    /** SCREEN_OFF arriving before this is the one we caused ourselves. */
-    private var selfSleepUntilMs = 0L
+    /** Identity shared by fetches scheduled during this lock session. */
+    @Volatile
+    private var lockSession: Any? = null
+    private var fetchTask: java.util.concurrent.Future<*>? = null
     private var lastVendorWakeMs = 0L
     private var breakerWindowStartMs = 0L
     private var breakerWakeCount = 0
@@ -144,9 +147,16 @@ class ScreenSaverService : Service() {
                         EventLog.SRC_SERVICE, "SCREEN_OFF",
                         "lockActive=${LockScreenActivity.isActive} call=${isCallInProgress()}"
                     )
-                    onScreenOff()
+                    selfWakeUntilMs = 0
+                    if (vendorCycle.finish()) {
+                        releaseWakeLock()
+                        EventLog.log(EventLog.SRC_SERVICE, "SLEEP_OK", "screen off confirmed")
+                    } else if (PrefsManager.isEnabled(this@ScreenSaverService)) {
+                        onScreenOff()
+                    }
                 }
                 Intent.ACTION_SCREEN_ON -> {
+                    if (!isSelfWake()) userInteracted()
                     EventLog.log(
                         EventLog.SRC_SERVICE, "SCREEN_ON",
                         "selfWake=${isSelfWake()} lockActive=${LockScreenActivity.isActive}"
@@ -154,9 +164,7 @@ class ScreenSaverService : Service() {
                 }
                 Intent.ACTION_USER_PRESENT -> {
                     EventLog.log(EventLog.SRC_SERVICE, "USER_PRESENT")
-                    cancelClockAlarm()
-                    cancelDataFetchAlarm()
-                    releaseWakeLock()
+                    endSession(restoreSleep = false)
                     EinkCompat.restoreFrontlight(this@ScreenSaverService)
                 }
             }
@@ -186,21 +194,23 @@ class ScreenSaverService : Service() {
             "interactive=${powerManager.isInteractive} a11y=${SleepAccessibilityService.isConnected} " +
                 "eink=${EinkCompat.isSupported} overlay=${Settings.canDrawOverlays(this)}"
         )
-
-        if (!powerManager.isInteractive) {
-            Log.d(TAG, "Service started with screen OFF → trigger lockscreen")
-            onScreenOff()
-        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action != ACTION_STOP && !PrefsManager.isEnabled(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent?.action != ACTION_STOP && lockSession == null && !powerManager.isInteractive) {
+            onScreenOff()
+            return START_STICKY
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 EventLog.log(EventLog.SRC_SERVICE, "SERVICE_STOP", "requested by the user")
-                cancelClockAlarm()
-                cancelDataFetchAlarm()
+                PrefsManager.setEnabled(this, false)
+                endSession()
                 sendBroadcast(Intent(LockScreenActivity.ACTION_FINISH).setPackage(packageName))
-                releaseWakeLock()
                 EinkCompat.restoreFrontlight(this)
                 stopSelf()
                 return START_NOT_STICKY
@@ -210,12 +220,12 @@ class ScreenSaverService : Service() {
                     EventLog.SRC_SERVICE, "ALARM_CLOCK",
                     "interactive=${powerManager.isInteractive} lockActive=${LockScreenActivity.isActive}"
                 )
-                onClockAlarmFired()
+                if (lockSession != null) onClockAlarmFired()
                 return START_STICKY
             }
             ACTION_FETCH_DATA -> {
                 EventLog.log(EventLog.SRC_SERVICE, "ALARM_FETCH")
-                onDataFetchAlarmFired()
+                if (lockSession != null) onDataFetchAlarmFired()
                 return START_STICKY
             }
         }
@@ -223,15 +233,27 @@ class ScreenSaverService : Service() {
     }
 
     override fun onDestroy() {
-        handler.removeCallbacksAndMessages(null)
-        cancelClockAlarm()
-        cancelDataFetchAlarm()
-        releaseWakeLock()
-        releaseFetchWakeLock()
+        endSession()
         unregisterScreenReceiver()
         EinkCompat.restoreFrontlight(this)
         Log.d(TAG, "Service destroyed")
         super.onDestroy()
+    }
+
+    private fun endSession(restoreSleep: Boolean = true) {
+        lockSession = null
+        handler.removeCallbacksAndMessages(null)
+        if (vendorCycle.finish() && restoreSleep && powerManager.isInteractive &&
+            keyguardManager.isDeviceLocked && !isCallInProgress()) {
+            SleepAccessibilityService.sleepNow()
+        }
+        selfWakeUntilMs = 0
+        cancelClockAlarm()
+        cancelDataFetchAlarm()
+        fetchTask?.cancel(true)
+        fetchTask = null
+        releaseFetchWakeLock()
+        releaseWakeLock()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -240,14 +262,7 @@ class ScreenSaverService : Service() {
 
     @SuppressLint("WakelockTimeout")
     private fun onScreenOff() {
-        // The latch. When we put the device to sleep ourselves the system hands
-        // us the resulting SCREEN_OFF like any other, and answering it with
-        // another wake is an endless loop — that is exactly what made the phone
-        // unusable the first time this was tried.
-        if (SystemClock.elapsedRealtime() < selfSleepUntilMs) {
-            EventLog.log(EventLog.SRC_SERVICE, "SCREEN_OFF_OURS", "latched, ignoring")
-            return
-        }
+        if (lockSession == null) lockSession = Any()
 
         // A call owns the screen. The proximity sensor does not broadcast
         // SCREEN_OFF, but the power button and the screen timeout do, and
@@ -314,7 +329,7 @@ class ScreenSaverService : Service() {
             cancelClockAlarm()
             // The fetches never touch the screen, so the caches stay warm for
             // whenever the cycle can run again.
-            triggerDataFetchIfStale()
+            onDataFetchAlarmFired()
             return
         }
 
@@ -323,17 +338,25 @@ class ScreenSaverService : Service() {
         // the system zeroes the xrz level before this broadcast reaches us, so the
         // call usually short-circuits — but other Bigme models may wire that level
         // up.
+        val vendorWake = canUseVendorWake()
+        if (vendorWake && (!keyguardManager.isDeviceLocked || !rateLimitAllowsVendorWake())) {
+            scheduleClockAlarm()
+            onDataFetchAlarmFired()
+            return
+        }
         EinkCompat.dimFrontlight(this)
-
-        val vendorWake = acquireScreenWakeLock()
+        acquireScreenWakeLock(vendorWake)
+        val wakeToken = if (vendorWake) scheduleSelfSleep() else null
+        scheduleClockAlarm()
+        onDataFetchAlarmFired()
 
         if (LockScreenActivity.isActive) {
             EventLog.log(EventLog.SRC_SERVICE, "LAUNCH_SKIP", "lock screen already active")
-            if (vendorWake) scheduleSelfSleep()
             return
         }
 
         val intent = Intent(this, LockScreenActivity::class.java).apply {
+            putExtra(LockScreenActivity.EXTRA_VENDOR_WAKE, vendorWake)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
             addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
@@ -342,6 +365,8 @@ class ScreenSaverService : Service() {
         // Small delay lets the system finish going to sleep before we launch;
         // the activity then turns the screen back on itself.
         handler.postDelayed({
+            if (isCallInProgress() || lockSession == null ||
+                (wakeToken != null && !vendorCycle.owns(wakeToken))) return@postDelayed
             try {
                 startActivity(intent)
                 EventLog.log(EventLog.SRC_SERVICE, "LAUNCH", "startActivity issued")
@@ -356,24 +381,13 @@ class ScreenSaverService : Service() {
                 )
             }
         }, LAUNCH_DELAY_MS)
-
-        if (vendorWake) scheduleSelfSleep()
-
-        scheduleClockAlarm()
-        triggerDataFetchIfStale()
     }
     // ════════ Vendor wake path + its interlocks ════════
 
-    /**
-     * Take the wake lock that will turn the panel on, and report whether it was
-     * the vendor one. The tagged wake is only taken when it can be undone and
-     * when neither the rate limit nor the circuit breaker objects; otherwise
-     * this is the old CPU-only lock and the activity wakes the display itself.
-     */
-    @SuppressLint("WakelockTimeout")
-    private fun acquireScreenWakeLock(): Boolean {
+    /** Only the tagged wake powers the vendor panel without lighting it. */
+    @SuppressLint("WakelockTimeout", "InvalidWakeLockTag")
+    private fun acquireScreenWakeLock(useVendor: Boolean) {
         releaseWakeLock()
-        val useVendor = canUseVendorWake() && rateLimitAllowsVendorWake()
         wakeLock = if (useVendor) {
             @Suppress("DEPRECATION")
             powerManager.newWakeLock(
@@ -396,7 +410,6 @@ class ScreenSaverService : Service() {
             "mode=${if (useVendor) "vendor(no backlight)" else "cpu-only(activity wakes)"} " +
                 "timeout=${WAKELOCK_TIMEOUT_MS}ms"
         )
-        return useVendor
     }
 
     /**
@@ -437,47 +450,33 @@ class ScreenSaverService : Service() {
      * what clears the vendor's wake-up-only flag; without it the panel stays
      * half-awake and the touchscreen ignores input.
      */
-    private fun scheduleSelfSleep() {
+    private fun scheduleSelfSleep(): Any {
+        val token = vendorCycle.begin()
         handler.postDelayed({
-            // The user may have woken the phone in the meantime — never sleep on
-            // them. A call that started inside the delay counts as the user being
-            // here, and it is the one case where sleeping is actively harmful.
-            if (!LockScreenActivity.isActive || !keyguardManager.isDeviceLocked || isCallInProgress()) {
-                EventLog.log(
-                    EventLog.SRC_SERVICE, "SLEEP_SKIP",
-                    "lockActive=${LockScreenActivity.isActive} " +
-                        "locked=${keyguardManager.isDeviceLocked} call=${isCallInProgress()}"
-                )
+            if (!vendorCycle.owns(token)) return@postDelayed
+            if (!keyguardManager.isDeviceLocked || isCallInProgress()) {
+                userInteracted()
+                releaseWakeLock()
                 return@postDelayed
             }
-            selfSleepUntilMs = SystemClock.elapsedRealtime() + SELF_SLEEP_GRACE_MS
             releaseWakeLock()
             if (!SleepAccessibilityService.sleepNow()) {
-                Log.w(TAG, "could not sleep → disabling the vendor path")
-                EventLog.log(
-                    EventLog.SRC_SERVICE, "SLEEP_FAIL",
-                    "lock action refused → vendor path off for this process"
-                )
+                vendorCycle.finish()
                 vendorWakeDisabled = true
-                selfSleepUntilMs = 0L
+                EventLog.log(EventLog.SRC_SERVICE, "SLEEP_FAIL", "lock action refused")
                 return@postDelayed
             }
             EventLog.log(EventLog.SRC_SERVICE, "SLEEP", "lock action sent")
-            // Trust nothing: confirm the device actually went down, or stop using
-            // a wake we cannot undo.
             handler.postDelayed({
-                if (powerManager.isInteractive) {
-                    Log.w(TAG, "still awake after the lock action → disabling the vendor path")
-                    EventLog.log(
-                        EventLog.SRC_SERVICE, "SLEEP_NOT_TAKEN",
-                        "still interactive 1.5s later → vendor path off for this process"
-                    )
+                if (vendorCycle.owns(token) && powerManager.isInteractive &&
+                    keyguardManager.isDeviceLocked && !isCallInProgress()) {
+                    vendorCycle.finish()
                     vendorWakeDisabled = true
-                } else {
-                    EventLog.log(EventLog.SRC_SERVICE, "SLEEP_OK", "device is down")
+                    EventLog.log(EventLog.SRC_SERVICE, "SLEEP_NOT_TAKEN")
                 }
             }, 1_500L)
         }, DRAW_SETTLE_MS)
+        return token
     }
 
     /**
@@ -501,16 +500,6 @@ class ScreenSaverService : Service() {
     }
 
     // ════════ WakeLock ════════
-
-    private fun acquireWakeLock() {
-        releaseWakeLock()
-        wakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "EinkScreensaver:DrawClock"
-        )
-        wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
-        Log.d(TAG, "WakeLock acquired (${WAKELOCK_TIMEOUT_MS}ms timeout)")
-    }
 
     private fun releaseWakeLock() {
         wakeLock?.let {
@@ -563,7 +552,7 @@ class ScreenSaverService : Service() {
         Log.d(TAG, "Clock alarm cancelled")
     }
 
-    @SuppressLint("WakelockTimeout")
+    @SuppressLint("WakelockTimeout", "InvalidWakeLockTag")
     private fun onClockAlarmFired() {
         // Never wake the panel out from under a call. The lock screen is in the
         // background behind the in-call UI at this point; redrawing it would be
@@ -584,8 +573,23 @@ class ScreenSaverService : Service() {
             return
         }
 
+        if (powerManager.isInteractive) {
+            if (LockScreenActivity.isActive) sendBroadcast(
+                Intent(LockScreenActivity.ACTION_UPDATE_DISPLAY).setPackage(packageName)
+            )
+            scheduleClockAlarm()
+            return
+        }
+        if (!LockScreenActivity.isActive) {
+            onScreenOff()
+            return
+        }
+        val useVendor = canUseVendorWake()
+        if (useVendor && (!keyguardManager.isDeviceLocked || !rateLimitAllowsVendorWake())) {
+            scheduleClockAlarm()
+            return
+        }
         releaseWakeLock()
-        val useVendor = canUseVendorWake() && rateLimitAllowsVendorWake()
         EventLog.log(
             EventLog.SRC_SERVICE, "WAKE",
             "at=clock_alarm mode=${if (useVendor) "vendor(no backlight)" else "plain(backlight up)"}"
@@ -624,25 +628,12 @@ class ScreenSaverService : Service() {
     }
 
     private fun scheduleDataFetchAlarm() {
-        val intervals = mutableListOf<Int>()
-        if (PrefsManager.isWeatherEnabled(this)) {
-            intervals.add(PrefsManager.getWeatherIntervalMin(this))
-        }
-        if (PrefsManager.isNewsEnabled(this)) {
-            intervals.add(PrefsManager.getNewsIntervalMin(this))
-        }
-        if (PrefsManager.isBookmateEnabled(this)) {
-            intervals.add(BOOKMATE_INTERVAL_MIN)
-        }
-        if (intervals.isEmpty()) return
-
-        val minInterval = intervals.min()
-        val intervalMs = minInterval * 60_000L
-        val triggerAt = SystemClock.elapsedRealtime() + intervalMs
+        val delayMs = DataSync.nextDelay(this, retryOverdue = true) ?: return
+        val triggerAt = SystemClock.elapsedRealtime() + delayMs
         alarmManager.setAndAllowWhileIdle(
             AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, getDataFetchPendingIntent()
         )
-        Log.d(TAG, "Data fetch alarm scheduled in ${minInterval}min")
+        Log.d(TAG, "Data fetch alarm scheduled in ${delayMs}ms")
     }
 
     private fun cancelDataFetchAlarm() {
@@ -650,79 +641,19 @@ class ScreenSaverService : Service() {
         Log.d(TAG, "Data fetch alarm cancelled")
     }
 
-    private fun triggerDataFetchIfStale() {
-        val ctx = this
-        val hasAnyData = PrefsManager.isWeatherEnabled(ctx) ||
-                PrefsManager.isNewsEnabled(ctx) ||
-                PrefsManager.isBookmateEnabled(ctx)
-        if (!hasAnyData) return
-
-        onDataFetchAlarmFired()
-    }
-
     private fun onDataFetchAlarmFired() {
-        releaseFetchWakeLock()
-        fetchWakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "EinkScreensaver:DataFetch"
-        )
+        val session = lockSession ?: return
+        if (fetchTask != null) return
+        val delayMs = DataSync.nextDelay(this) ?: return
+        if (delayMs > 0) {
+            scheduleDataFetchAlarm()
+            return
+        }
+        fetchWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EinkScreensaver:DataFetch")
         fetchWakeLock?.acquire(FETCH_WAKELOCK_TIMEOUT_MS)
-
-        val ctx = applicationContext
-        kotlin.concurrent.thread {
-            try {
-                val now = System.currentTimeMillis()
-
-                // Weather
-                if (PrefsManager.isWeatherEnabled(ctx)) {
-                    val interval = PrefsManager.getWeatherIntervalMin(ctx) * 60_000L
-                    if (now - PrefsManager.getWeatherCacheTimeMs(ctx) > interval) {
-                        val data = WeatherFetcher.fetch(
-                            PrefsManager.getWeatherCity(ctx),
-                            PrefsManager.getWeatherStepHours(ctx),
-                            PrefsManager.getWeatherSlots(ctx)
-                        )
-                        if (data != null) {
-                            PrefsManager.setWeatherCache(ctx, data.toJson())
-                            Log.d(TAG, "Weather cache updated")
-                        }
-                    }
-                }
-
-                // News
-                if (PrefsManager.isNewsEnabled(ctx)) {
-                    val interval = PrefsManager.getNewsIntervalMin(ctx) * 60_000L
-                    if (now - PrefsManager.getNewsCacheTimeMs(ctx) > interval) {
-                        val downloadCount = PrefsManager.getNewsDownloadCount(ctx)
-                        val bodyTags = PrefsManager.getNewsBodyTagList(ctx)
-                        val items = NewsFetcher.fetch(PrefsManager.getNewsRssUrl(ctx), downloadCount, bodyTags)
-                        if (items != null) {
-                            PrefsManager.setNewsCache(ctx, NewsFetcher.itemsToJson(items))
-                            Log.d(TAG, "News cache updated")
-                        }
-                    }
-                }
-
-                // Bookmate
-                if (PrefsManager.isBookmateEnabled(ctx)) {
-                    val interval = BOOKMATE_INTERVAL_MIN * 60_000L
-                    if (now - PrefsManager.getBookmateCacheTimeMs(ctx) > interval) {
-                        val book = BookmateFetcher.fetch(PrefsManager.getBookmateUserId(ctx))
-                        if (book != null) {
-                            PrefsManager.setBookmateCache(ctx, book.toJson())
-                            if (book.coverUrl.isNotBlank()) {
-                                ImageCache.downloadAndCache(ctx, book.coverUrl)
-                            }
-                            Log.d(TAG, "Bookmate cache updated")
-                        }
-                    }
-                }
-                sendBroadcast(Intent(ACTION_DATA_UPDATED).setPackage(packageName))
-                EventLog.log(EventLog.SRC_SERVICE, "FETCH_DONE")
-            } catch (e: Exception) {
-                EventLog.log(EventLog.SRC_SERVICE, "FETCH_FAIL", e.message ?: e.javaClass.simpleName)
-                Log.w(TAG, "Data fetch error: ${e.message}")
-            } finally {
+        fetchTask = DataSync.start(applicationContext, manual = false, active = { lockSession === session }) {
+            if (lockSession === session) {
+                fetchTask = null
                 releaseFetchWakeLock()
                 scheduleDataFetchAlarm()
             }
