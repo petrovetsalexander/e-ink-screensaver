@@ -868,138 +868,76 @@ class LockScreenActivity : AppCompatActivity() {
 
     // ════════ Display ════════
 
-    /**
-     * Weather code to emoji. Handles both what the current source stores and
-     * what the previous one did, because a cache written before the switch to
-     * Open-Meteo is still valid until the next fetch:
-     *
-     *  - a WMO code as a plain number ("0", "61", "95") — Open-Meteo
-     *  - an OpenWeatherMap icon id ("10d", "01n")
-     *  - neither, in which case the description is matched as a last resort
-     */
-    private fun weatherIconForCode(code: String, fallbackDesc: String, isDay: Boolean = true): String {
-        val wmo = code.toIntOrNull()
-        if (wmo != null) {
-            return when (wmo) {
-                0 -> if (isDay) "☀️" else "🌙"                  // clear
-                1, 2 -> "⛅"                                                   // partly cloudy
-                3 -> "☁️"                                                // overcast
-                45, 48 -> "🌫️"                                     // fog
-                in 51..57 -> "🌦️"                                  // drizzle
-                in 61..67 -> "☔"                                              // rain
-                in 71..77 -> "❄️"                                        // snow
-                in 80..82 -> "🌧️"                                  // rain showers
-                85, 86 -> "❄️"                                           // snow showers
-                95, 96, 99 -> "⚡"                                             // thunderstorm
-                else -> "☁️"
+    /** Accept both WMO codes and older OpenWeatherMap cache entries. */
+    private fun weatherIconForCode(code: String, fallbackDesc: String, isDay: Boolean): Int {
+        val clear = if (isDay && !code.endsWith("n")) R.drawable.ic_weather_sun else R.drawable.ic_weather_moon
+        val condition = code.toIntOrNull() ?: when (code.take(2)) {
+            "01" -> 0
+            "02" -> 2
+            "03", "04" -> 3
+            "09", "10" -> 61
+            "11" -> 95
+            "13" -> 71
+            "50" -> 45
+            else -> {
+                val desc = fallbackDesc.lowercase()
+                when {
+                    "гроз" in desc -> 95
+                    "снег" in desc || "метел" in desc -> 71
+                    "дожд" in desc || "ливен" in desc -> 61
+                    "морос" in desc -> 51
+                    "туман" in desc || "дымк" in desc -> 45
+                    "пасмурн" in desc -> 3
+                    "облачн" in desc -> 2
+                    "ясн" in desc -> 0
+                    else -> -1
+                }
             }
         }
-        // The trailing d/n is day/night; only the clear-sky icon differs by it.
-        return when (code.take(2)) {
-            "01" -> if (code.endsWith("n")) "🌙" else "☀️"
-            "02" -> "⛅"
-            "03", "04" -> "☁️"
-            "09" -> "🌧️"
-            "10" -> "☔"
-            "11" -> "⚡"
-            "13" -> "❄️"
-            "50" -> "🌫️"
-            else -> weatherIcon(fallbackDesc)
+        return when (condition) {
+            0 -> clear
+            1, 2 -> R.drawable.ic_weather_partly
+            3 -> R.drawable.ic_weather_cloud
+            45, 48 -> R.drawable.ic_weather_fog
+            in 51..57 -> R.drawable.ic_weather_drizzle
+            in 61..67, in 80..82 -> R.drawable.ic_weather_rain
+            in 71..77, 85, 86 -> R.drawable.ic_weather_snow
+            95, 96, 99 -> R.drawable.ic_weather_storm
+            else -> R.drawable.ic_weather_thermometer
         }
     }
 
-    /**
-     * One forecast slot: hour on top, then the icon with a small two-line
-     * precipitation column beside it, then the temperature. The column appears
-     * only when rain or snow is actually expected — see [WeatherData.ForecastItem.hasPrecip].
-     *
-     * [baseSp] is small by design (7-10sp): these sit in the corner beside the
-     * clock, so the sizes here are offsets from it rather than from the module
-     * font size.
-     */
-    private fun buildForecastSlot(item: WeatherData.ForecastItem, baseSp: Float): View {
-        val density = resources.displayMetrics.density
-        val slot = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            // wrap_content, not weight: the row itself is wrap_content in the
-            // corner, so weights would collapse every slot to nothing.
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = (6 * density).toInt() }
-        }
+    private fun TextView.setWeatherIcon(resource: Int, size: Int) {
+        val icon = ContextCompat.getDrawable(context, resource) ?: return
+        icon.setBounds(0, 0, size, size)
+        compoundDrawablePadding = (4 * resources.displayMetrics.density).roundToInt()
+        setCompoundDrawablesRelative(icon, null, null, null)
+    }
 
-        slot.addView(TextView(this).apply {
+    private fun degrees(temp: Int): String = if (temp > 0) "+$temp°" else "$temp°"
+
+    private fun buildForecastSlot(item: WeatherData.ForecastItem, baseSp: Float): View {
+        val slot = layoutInflater.inflate(R.layout.weather_forecast_slot, weatherForecastRow, false)
+        slot.findViewById<TextView>(R.id.forecastHour).apply {
             text = item.hour
             textSize = baseSp
-            setTextColor(0xFF555555.toInt())
-            includeFontPadding = false
-        })
-
-        val iconRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
         }
-        iconRow.addView(TextView(this).apply {
-            text = weatherIconForCode(item.icon, "", item.isDay)
-            textSize = baseSp + 3f
-            includeFontPadding = false
-        })
-        if (item.hasPrecip) {
-            val precip = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = (2 * density).toInt() }
-            }
-            precip.addView(TextView(this).apply {
-                text = "${item.pop}%"
-                textSize = baseSp - 1f
-                setTextColor(0xFF333333.toInt())
-                includeFontPadding = false
-            })
-            if (item.precipMm > 0.0) {
-                precip.addView(TextView(this).apply {
-                    text = getString(R.string.weather_precip_mm, item.precipMm)
-                    textSize = baseSp - 1f
-                    setTextColor(0xFF555555.toInt())
-                    includeFontPadding = false
-                })
-            }
-            iconRow.addView(precip)
+        slot.findViewById<TextView>(R.id.forecastTemperature).apply {
+            text = degrees(item.temp)
+            textSize = baseSp + 2f
+            setWeatherIcon(weatherIconForCode(item.icon, "", item.isDay), (textSize * 1.25f).roundToInt())
         }
-        slot.addView(iconRow)
-
-        slot.addView(TextView(this).apply {
-            val sign = if (item.temp > 0) "+" else ""
-            text = "$sign${item.temp}°"
-            textSize = baseSp + 1f
-            setTextColor(0xFF000000.toInt())
-            includeFontPadding = false
-        })
-
+        if (item.hasPrecip) slot.findViewById<TextView>(R.id.forecastPrecip).apply {
+            text = if (item.precipMm > 0.0) "${item.pop}%\n" + getString(R.string.weather_precip_mm, item.precipMm)
+                else "${item.pop}%"
+            textSize = baseSp - 1f
+            visibility = View.VISIBLE
+        }
         return slot
     }
 
-    private fun weatherIcon(desc: String): String {
-        val d = desc.lowercase()
-        return when {
-            d.contains("\u0433\u0440\u043E\u0437") -> "\u26A1"       // гроз → lightning
-            d.contains("\u0441\u043D\u0435\u0433") || d.contains("\u043C\u0435\u0442\u0435\u043B") -> "\u2744\uFE0F" // снег/метел → snowflake
-            d.contains("\u0434\u043E\u0436\u0434") || d.contains("\u043B\u0438\u0432\u0435\u043D") -> "\u2614"       // дождь/ливен → rain
-            d.contains("\u043C\u043E\u0440\u043E\u0441") -> "\uD83C\uDF27\uFE0F"       // морос → drizzle
-            d.contains("\u0442\u0443\u043C\u0430\u043D") || d.contains("\u0434\u044B\u043C\u043A") -> "\uD83C\uDF2B\uFE0F" // туман/дымк → fog
-            d.contains("\u043F\u0430\u0441\u043C\u0443\u0440\u043D") -> "\u2601\uFE0F"  // пасмурн → cloud
-            d.contains("\u043E\u0431\u043B\u0430\u0447\u043D") -> "\u26C5"              // облачн → partly cloudy
-            d.contains("\u044F\u0441\u043D") -> "\u2600\uFE0F"                           // ясн → sun
-            else -> "\uD83C\uDF21\uFE0F"                                                 // thermometer
-        }
-    }
-
     private fun getModuleView(key: String): View? = when (key) {
-        "clock" -> headerRow
+        "clock" -> findViewById(R.id.headerModule)
         // Weather now lives inside the header row, so it owns no slot in the
         // stack. The key stays valid for saved orders; mapNotNull skips it.
         "weather" -> null
@@ -1166,28 +1104,21 @@ class LockScreenActivity : AppCompatActivity() {
             PrefsManager.getFontSizeWeather(this).toFloat())
         if (style == renderedWeather) return
         renderedWeather = style
+        weatherForecastRow.visibility = View.GONE
         val weatherJson = style.json
         if (weatherJson.isNotBlank()) {
             val weather = WeatherData.fromJson(weatherJson)
             if (weather != null) {
                 val weatherFontSize = style.size
                 val icon = weatherIconForCode(weather.currentIcon, weather.currentDesc, weather.currentIsDay)
-                val tempSign = if (weather.currentTemp > 0) "+" else ""
-                // The summary sits beside the clock now, so it drops the long
-                // description \u2014 that line would push the row off the screen.
-                weatherCurrentText.text = "$icon ${tempSign}${weather.currentTemp}\u00B0C"
-                weatherCurrentText.textSize = weatherFontSize
-
-                val daySign = if (weather.dayTemp > 0) "+" else ""
-                val nightSign = if (weather.nightTemp > 0) "+" else ""
-                weatherDayNightText.text = "\u2600\uFE0F ${daySign}${weather.dayTemp}\u00B0 / \uD83C\uDF19 ${nightSign}${weather.nightTemp}\u00B0"
-                weatherDayNightText.textSize = weatherFontSize - 3f
+                weatherCurrentText.text = degrees(weather.currentTemp) + "C"
+                weatherCurrentText.textSize = weatherFontSize + 2f
+                weatherCurrentText.setWeatherIcon(icon, (weatherCurrentText.textSize * 1.35f).roundToInt())
+                weatherDayNightText.text = "↑ ${degrees(weather.dayTemp)}   ↓ ${degrees(weather.nightTemp)}"
+                weatherDayNightText.textSize = (weatherFontSize - 3f).coerceAtLeast(10f)
                 weatherSummary.visibility = View.VISIBLE
 
-                // Deliberately much smaller than the summary: four slots with
-                // an icon and a precipitation column each have to fit the
-                // corner beside the clock.
-                val slotSize = (weatherFontSize - 6f).coerceIn(7f, 10f)
+                val slotSize = (weatherFontSize - 5f).coerceIn(9f, 11f)
                 weatherForecastRow.removeAllViews()
                 if (weather.forecast.isNotEmpty()) {
                     for (item in weather.forecast) {
