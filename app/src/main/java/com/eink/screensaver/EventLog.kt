@@ -202,7 +202,10 @@ object EventLog {
             "keyguard      : locked=" + keyguard.isKeyguardLocked +
                 " secure=" + keyguard.isKeyguardSecure
         )
-        appendLine("lock activity : active=" + LockScreenActivity.isActive)
+        appendLine(
+            "lock activity : active=" + LockScreenActivity.isActive +
+                " mode=" + LockScreenActivity.lockMode()
+        )
         appendLine(
             "frontlight    : vendor=" + EinkCompat.getFrontlight() +
                 " saved=" + PrefsManager.getSavedFrontlight(context) +

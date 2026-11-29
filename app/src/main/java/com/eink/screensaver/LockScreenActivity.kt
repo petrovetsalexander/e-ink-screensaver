@@ -119,6 +119,40 @@ class LockScreenActivity : AppCompatActivity() {
         @Volatile
         var isActive = false
             private set
+
+        /**
+         * Whether a keyguard was up at any point during this lock session.
+         *
+         * Not every device has one. With the screen lock set to *None* — which
+         * is how a HiBreak Pro Color turned up — there is no keyguard to show,
+         * to dismiss or to ask about, and both `isKeyguardLocked` and
+         * `isDeviceLocked` answer false for ever. Reading that as "the user is
+         * already here" is what made the dashboard finish itself the instant it
+         * resumed: three clearing passes and nothing drawn, every lock.
+         *
+         * So the keyguard is a signal, not the premise. Seen once, it is what
+         * says whether the user is still away; never seen, the dashboard owns
+         * the panel itself and leaves on a wake it did not cause — see
+         * [ScreenSaverService.isSelfWake] — or on a touch.
+         *
+         * `isKeyguardLocked`, not `isDeviceLocked`: the latter is false on an
+         * insecure keyguard, during the lock delay of a secure one and while a
+         * trust agent holds the device unlocked, and in all three the lock
+         * screen is still up and still ours.
+         */
+        @Volatile
+        private var keyguardSeen = false
+
+        /**
+         * Is the dashboard still the thing in front of the user? The service
+         * asks before putting the device back to sleep, and the answer has to
+         * hold on a device with no keyguard to consult.
+         */
+        fun isHoldingPanel(keyguardManager: KeyguardManager): Boolean =
+            isActive && (!keyguardSeen || keyguardManager.isKeyguardLocked)
+
+        /** For the trace: which of the two exit conditions is in force. */
+        fun lockMode(): String = if (keyguardSeen) "keyguard" else "self"
     }
 
     private lateinit var mainContainer: LinearLayout
@@ -206,10 +240,10 @@ class LockScreenActivity : AppCompatActivity() {
 
     private val unlockPollRunnable = object : Runnable {
         override fun run() {
-            if (!keyguardManager.isDeviceLocked) {
+            if (userDismissedKeyguard()) {
                 Log.d(TAG, "POLL: device unlocked → vibrate + finish")
                 vibrateConfirmation()
-                finishOnUnlock()
+                finishOnUnlock("poll: the keyguard is gone")
                 return
             }
             handler.postDelayed(this, UNLOCK_POLL_INTERVAL_MS)
@@ -231,15 +265,35 @@ class LockScreenActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Adopt the keyguard path the moment a keyguard is actually seen, and say
+     * whether it is up right now.
+     */
+    private fun noteKeyguardState(): Boolean {
+        val locked = keyguardManager.isKeyguardLocked
+        if (locked) keyguardSeen = true
+        return locked
+    }
+
+    /**
+     * Has the user unlocked? Only a device that has a keyguard can answer this;
+     * without one the question is meaningless and the exit comes from the user
+     * waking the screen or touching the panel instead.
+     */
+    private fun userDismissedKeyguard(): Boolean = !noteKeyguardState() && keyguardSeen
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_BATTERY_CHANGED -> lastBattery = intent
                 Intent.ACTION_USER_PRESENT -> {
                     Log.d(TAG, "USER_PRESENT broadcast → checking")
-                    if (!keyguardManager.isDeviceLocked) {
+                    // Where there is no keyguard the system broadcasts this on
+                    // every single wake, our own redraws included, so it only
+                    // means anything once a keyguard has actually been seen.
+                    if (userDismissedKeyguard()) {
                         vibrateConfirmation()
-                        finishOnUnlock()
+                        finishOnUnlock("USER_PRESENT: the keyguard is gone")
                     }
                 }
                 ACTION_FINISH -> {
@@ -254,12 +308,19 @@ class LockScreenActivity : AppCompatActivity() {
                     stopUnlockPolling()
                 }
                 Intent.ACTION_SCREEN_ON -> {
+                    val selfWake = ScreenSaverService.isSelfWake()
+                    noteKeyguardState()
                     EventLog.log(
                         EventLog.SRC_LOCK, "SCREEN_ON",
-                        "selfWake=${ScreenSaverService.isSelfWake()}"
+                        "selfWake=$selfWake mode=${lockMode()}"
                     )
+                    if (!isPreview && !keyguardSeen && !selfWake) {
+                        vibrateConfirmation()
+                        finishOnUnlock("the user woke the screen and there is no keyguard")
+                        return
+                    }
                     if (PrefsManager.isBlockBookEnabled(context)) music.connect() else music.disconnect()
-                    music.setInteractive(hasWindowFocus() && !ScreenSaverService.isSelfWake())
+                    music.setInteractive(hasWindowFocus() && !selfWake)
                     requestDisplayRefresh()
                     if (!isPreview) {
                         startUnlockPolling()
@@ -297,6 +358,13 @@ class LockScreenActivity : AppCompatActivity() {
                 screenBrightness = 0.0f
             }
             EinkCompat.dimFrontlight(this)
+
+            // A fresh lock session decides from scratch whether this device has
+            // a keyguard — it is a user setting and it can change between one
+            // lock and the next. By the time we are created the device has been
+            // asleep, so any keyguard there is is already showing.
+            keyguardSeen = false
+            noteKeyguardState()
         }
 
         if (!isPreview) {
@@ -426,7 +494,7 @@ class LockScreenActivity : AppCompatActivity() {
             EventLog.SRC_LOCK, "CREATE",
             "preview=$isPreview vendorWake=${ScreenSaverService.canUseVendorWake()} " +
                 "turnScreenOn=${!isPreview && !intent.getBooleanExtra(EXTRA_VENDOR_WAKE, false)} " +
-                "locked=${keyguardManager.isKeyguardLocked}"
+                "locked=${keyguardManager.isKeyguardLocked} mode=${lockMode()}"
         )
     }
 
@@ -451,16 +519,17 @@ class LockScreenActivity : AppCompatActivity() {
 
         isActive = true
 
-        if (!keyguardManager.isDeviceLocked) {
-            EventLog.log(EventLog.SRC_LOCK, "RESUME", "device already unlocked → finish")
+        if (userDismissedKeyguard()) {
+            EventLog.log(EventLog.SRC_LOCK, "RESUME", "the keyguard is gone → finish")
             vibrateConfirmation()
-            finishOnUnlock()
+            finishOnUnlock("resume: the keyguard is gone")
             return
         }
 
         EventLog.log(
             EventLog.SRC_LOCK, "RESUME",
-            "backgrounded=$wasBackgrounded promptPending=$unlockPromptPending"
+            "mode=${lockMode()} backgrounded=$wasBackgrounded " +
+                "promptPending=$unlockPromptPending"
         )
 
         if (wasBackgrounded) {
@@ -557,10 +626,8 @@ class LockScreenActivity : AppCompatActivity() {
      */
     private fun requestUnlockPrompt(source: String) {
         if (isPreview) return
-        // isKeyguardLocked, not isDeviceLocked: the latter is false whenever the
-        // keyguard is not secure or the device is in a trusted state, and the
-        // prompt is exactly what is wanted in those cases too. (The unlock poll
-        // keeps using isDeviceLocked — it answers a different question.)
+        // No keyguard showing, nothing to ask. That is every wake in self mode
+        // and every wake after an unlock in keyguard mode.
         if (!keyguardManager.isKeyguardLocked) {
             unlockPromptPending = false
             return
@@ -637,6 +704,11 @@ class LockScreenActivity : AppCompatActivity() {
         super.onUserInteraction()
         if (isPreview) return
         ScreenSaverService.userInteracted()
+        if (!noteKeyguardState() && !keyguardSeen) {
+            vibrateConfirmation()
+            finishOnUnlock("the user touched the panel and there is no keyguard")
+            return
+        }
         if (!music.visible) {
             unlockPromptPending = true
             requestUnlockPrompt("interaction")
@@ -696,7 +768,7 @@ class LockScreenActivity : AppCompatActivity() {
 
     // ════════ Finish ════════
 
-    private fun finishOnUnlock() {
+    private fun finishOnUnlock(reason: String) {
         // Three things race to notice an unlock — the poll, USER_PRESENT and
         // onResume — and finish() does not stop the other two from arriving, so
         // without this the panel got both sets of clearing passes: six flashes
@@ -706,11 +778,19 @@ class LockScreenActivity : AppCompatActivity() {
             return
         }
         unlockHandled = true
-        EventLog.log(EventLog.SRC_LOCK, "UNLOCK", "clearing the panel and finishing")
+        // Before anything slow: the service's guards ask this before sleeping,
+        // and an activity on its way out must not read as one holding the panel.
+        isActive = false
+        EventLog.log(EventLog.SRC_LOCK, "UNLOCK", "$reason → clearing the panel and finishing")
         stopUnlockPolling()
         // The poll is the reliable unlock signal here — USER_PRESENT proved flaky —
         // so restore the frontlight from this path too, not just from the service.
         EinkCompat.restoreFrontlight(this)
+        // The service learnt about the end of a lock session from USER_PRESENT
+        // alone, which a device with no keyguard sends on every wake and a
+        // device with one does not send until the keyguard goes. Saying it
+        // outright is what stops the alarms running on into the user's session.
+        ScreenSaverService.onLockEnded?.invoke()
         clearPanelOnExit()
         finish()
         @Suppress("DEPRECATION")

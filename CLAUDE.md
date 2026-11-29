@@ -129,13 +129,26 @@ The interesting failures happen while the device is asleep and off the cable, an
 - Every session and every export starts with `EventLog.snapshot`: firmware, vendor-path availability, accessibility bound/enabled, overlay grant, keyguard state, both brightness values, `screen_off_timeout`, `hidden_api_policy`. Most questions a trace raises are answered there.
 - Sharing goes through a `FileProvider` (`${applicationId}.fileprovider`, `res/xml/file_paths.xml`) as `text/plain`, so the file survives being forwarded.
 
-Event names are grep targets and must not drift. The vocabulary: `SCREEN_OFF` / `SCREEN_OFF_OURS` / `SCREEN_ON` / `USER_PRESENT`, `PATH` (which branch the lock cycle took), `WAKE` / `WAKE_RATELIMIT` / `BREAKER_TRIP`, `LAUNCH` / `LAUNCH_FAIL` / `LAUNCH_SKIP`, `SLEEP` / `SLEEP_OK` / `SLEEP_SKIP` / `SLEEP_FAIL` / `SLEEP_NOT_TAKEN`, `CREATE` / `RESUME` / `STOP` / `DESTROY`, `DRAW` (`mode=full|partial`), `EXIT_CLEAR`, `PROMPT` and its outcomes (`PROMPT_REFUSED`, `PROMPT_DISMISSED`, `PROMPT_CANCELLED`, `PROMPT_GIVE_UP`, `PROMPT_SKIP`), `UNLOCK`, `DIM` / `RESTORE` and their `_SKIP`/`_FAIL` variants, `A11Y_MISSING` / `A11Y_LOST` / `CONNECTED` / `UNBOUND` / `INTERRUPT` / `LOCK_ACTION`, `ALARM_CLOCK` / `ALARM_FETCH` / `FETCH_DONE` / `FETCH_FAIL`, `CALL_GUARD`.
+Event names are grep targets and must not drift. The vocabulary: `SCREEN_OFF` / `SCREEN_OFF_OURS` / `SCREEN_ON` / `USER_PRESENT`, `PATH` (which branch the lock cycle took), `WAKE` / `WAKE_RATELIMIT` / `BREAKER_TRIP`, `LAUNCH` / `LAUNCH_FAIL` / `LAUNCH_SKIP`, `SLEEP` / `SLEEP_OK` / `SLEEP_SKIP` / `SLEEP_FAIL` / `SLEEP_NOT_TAKEN`, `CREATE` / `RESUME` / `STOP` / `DESTROY`, `DRAW` (`mode=full|partial`), `EXIT_CLEAR`, `PROMPT` and its outcomes (`PROMPT_REFUSED`, `PROMPT_DISMISSED`, `PROMPT_CANCELLED`, `PROMPT_GIVE_UP`, `PROMPT_SKIP`), `UNLOCK` / `UNLOCK_DUP` / `LOCK_ENDED`, `DIM` / `RESTORE` and their `_SKIP`/`_FAIL` variants, `A11Y_MISSING` / `A11Y_LOST` / `CONNECTED` / `UNBOUND` / `INTERRUPT` / `LOCK_ACTION`, `ALARM_CLOCK` / `ALARM_FETCH` / `FETCH_DONE` / `FETCH_FAIL`, `CALL_GUARD`.
 
 ### The keyguard prompt
 
 `setShowWhenLocked` means a power press lights the panel on the dashboard and nothing else — no pattern, no fingerprint hint — so `LockScreenActivity` asks for `requestDismissKeyguard`. The request arrives on the `SCREEN_ON` broadcast, which the system sends *before* the activity is resumed, and a dismiss request from an unresumed activity is refused. Nothing throws; the ask simply goes nowhere. That is the "sometimes no pattern appears, but the fingerprint sensor still works" report — the sensor is the keyguard's own and never needed us.
 
 So the request is now lifecycle-driven: `promptForUnlockIfUserWoke` only records the intent in `unlockPromptPending`, and `requestUnlockPrompt` runs from the broadcast, `onResume` and `onWindowFocusChanged`, debounced to one ask per `PROMPT_DEBOUNCE_MS`. It passes a `KeyguardDismissCallback`, which is the only way to learn that an ask was refused, and a refusal is re-tried up to `PROMPT_MAX_RETRIES` times `PROMPT_RETRY_MS` apart. `onUserInteraction` asks again as well, so a touch is the manual way out when everything else has failed.
+
+### The lock signal, and devices with no keyguard
+
+"Is the user still away" used to be `KeyguardManager.isDeviceLocked`, and that is only ever true on a device with a **secure** screen lock. A HiBreak Pro Color whose screen lock is *None* answers false for ever, so every cycle ran wake → launch → `RESUME device already unlocked → finish` → the three `EXIT_CLEAR` passes, which from the outside is "the screen refreshes three times on lock and nothing is drawn". `isDeviceLocked` is also false on a swipe keyguard, during the lock delay of a secure one, and while a trust agent holds the device unlocked — all states where the lock screen is still up and the dashboard should still be on the panel.
+
+So the question is asked of `isKeyguardLocked` now, and the keyguard is a signal rather than the premise. `LockScreenActivity.keyguardSeen` records whether a keyguard was up at any point in this lock session — probed in `onCreate`, on every `SCREEN_ON` and on every poll tick — and it picks the exit condition:
+
+- **keyguard mode** — unchanged: the poll, `USER_PRESENT` and `onResume` finish the activity as soon as `isKeyguardLocked` goes false.
+- **self mode**, no keyguard ever seen — there is nothing to unlock, so the dashboard owns the panel and leaves on a `SCREEN_ON` that `ScreenSaverService.isSelfWake()` does not claim, or on a touch. The power button *is* the unlock.
+
+`LockScreenActivity.isHoldingPanel(km)` is the same predicate for the service: `scheduleSelfSleep` asks it instead of `isDeviceLocked`, which is what used to log `SLEEP_SKIP` on every cycle and leave such a device awake until the screen timeout — 7 days on the machine this was traced on. Both event lines now carry `mode=keyguard|self`, and so does the session snapshot.
+
+Two more things go wrong on a device with no keyguard, and they are fixed with it. The system broadcasts `USER_PRESENT` on **every** wake there, ours included and ~80 ms before the activity is even launched: the service ignores it inside its own self-wake window, because it was cancelling both alarms and dropping the wake lock in the middle of the cycle it had just started. And since `USER_PRESENT` is then no signal of the session ending either, `finishOnUnlock` broadcasts `ACTION_LOCK_ENDED` and the service does its end-of-session cleanup from that.
 
 ### Localization
 

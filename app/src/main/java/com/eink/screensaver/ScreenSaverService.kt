@@ -114,6 +114,8 @@ class ScreenSaverService : Service() {
         const val ACTION_DATA_UPDATED = "com.eink.screensaver.ACTION_DATA_UPDATED"
         internal var onTrackChanged: (() -> Unit)? = null
             private set
+        internal var onLockEnded: (() -> Unit)? = null
+            private set
         private const val ACTION_FETCH_DATA = "com.eink.screensaver.ACTION_FETCH_DATA"
         private const val FETCH_REQUEST_CODE = 2002
         private const val FETCH_WAKELOCK_TIMEOUT_MS = 20_000L
@@ -143,7 +145,7 @@ class ScreenSaverService : Service() {
     private fun refreshSleepingPlayer() {
         handler.removeCallbacks(musicRefresh)
         if (lockSession == null || !LockScreenActivity.isActive || powerManager.isInteractive ||
-            !keyguardManager.isDeviceLocked || !canUseVendorWake() || isCallInProgress() ||
+            !LockScreenActivity.isHoldingPanel(keyguardManager) || !canUseVendorWake() || isCallInProgress() ||
             !PrefsManager.isBlockBookEnabled(this) || !PrefsManager.isEnabled(this)) return
 
         // Coalesce quick skips without spending the last wake in the breaker's window.
@@ -189,12 +191,36 @@ class ScreenSaverService : Service() {
                     )
                 }
                 Intent.ACTION_USER_PRESENT -> {
+                    // A device with no keyguard to dismiss broadcasts this on
+                    // every wake, ours included — and it arrives before the
+                    // activity is even launched, so taking it at face value
+                    // cancelled the alarms and dropped the wake lock in the
+                    // middle of the lock cycle it had just started. Our own
+                    // wake is the whole test: a real unlock inside the same
+                    // window still reaches us directly when the
+                    // lock screen finishes.
+                    if (isSelfWake()) {
+                        EventLog.log(
+                            EventLog.SRC_SERVICE, "USER_PRESENT",
+                            "our own wake → ignored"
+                        )
+                        return
+                    }
                     EventLog.log(EventLog.SRC_SERVICE, "USER_PRESENT")
-                    endSession(restoreSleep = false)
-                    EinkCompat.restoreFrontlight(this@ScreenSaverService)
+                    onLockSessionEnded()
                 }
             }
         }
+    }
+
+    /**
+     * The user is back: stop driving the panel and give the frontlight back.
+     * Reached from USER_PRESENT and from the lock screen's own exit, because
+     * neither signal exists on every device.
+     */
+    private fun onLockSessionEnded() {
+        endSession(restoreSleep = false)
+        EinkCompat.restoreFrontlight(this)
     }
 
     // ════════ Lifecycle ════════
@@ -211,6 +237,7 @@ class ScreenSaverService : Service() {
         startForeground(NOTIFICATION_ID, buildPersistentNotification())
         registerScreenReceiver()
         onTrackChanged = ::refreshSleepingPlayer
+        onLockEnded = ::onLockSessionEnded
 
         // If the process died while the frontlight was dimmed, the panel light is
         // still off. Put it back before anything else.
@@ -263,16 +290,20 @@ class ScreenSaverService : Service() {
         endSession()
         unregisterScreenReceiver()
         onTrackChanged = null
+        onLockEnded = null
         EinkCompat.restoreFrontlight(this)
         Log.d(TAG, "Service destroyed")
         super.onDestroy()
     }
 
+    private fun canRefreshBeforeLaunch(): Boolean =
+        keyguardManager.isKeyguardLocked || !keyguardManager.isDeviceSecure
+
     private fun endSession(restoreSleep: Boolean = true) {
         lockSession = null
         handler.removeCallbacksAndMessages(null)
         if (vendorCycle.finish() && restoreSleep && powerManager.isInteractive &&
-            keyguardManager.isDeviceLocked && !isCallInProgress()) {
+            canRefreshBeforeLaunch() && !isCallInProgress()) {
             SleepAccessibilityService.sleepNow()
         }
         selfWakeUntilMs = 0
@@ -367,7 +398,7 @@ class ScreenSaverService : Service() {
         // call usually short-circuits — but other Bigme models may wire that level
         // up.
         val vendorWake = canUseVendorWake()
-        if (vendorWake && (!keyguardManager.isDeviceLocked || !rateLimitAllowsVendorWake())) {
+        if (vendorWake && (!canRefreshBeforeLaunch() || !rateLimitAllowsVendorWake())) {
             scheduleClockAlarm()
             onDataFetchAlarmFired()
             return
@@ -482,7 +513,9 @@ class ScreenSaverService : Service() {
         val token = vendorCycle.begin()
         handler.postDelayed({
             if (!vendorCycle.owns(token)) return@postDelayed
-            if (!keyguardManager.isDeviceLocked || isCallInProgress()) {
+            val canStayLocked = if (LockScreenActivity.isActive) LockScreenActivity.isHoldingPanel(keyguardManager)
+                else canRefreshBeforeLaunch()
+            if (!canStayLocked || isCallInProgress()) {
                 userInteracted()
                 releaseWakeLock()
                 return@postDelayed
@@ -497,7 +530,7 @@ class ScreenSaverService : Service() {
             EventLog.log(EventLog.SRC_SERVICE, "SLEEP", "lock action sent")
             handler.postDelayed({
                 if (vendorCycle.owns(token) && powerManager.isInteractive &&
-                    keyguardManager.isDeviceLocked && !isCallInProgress()) {
+                    canRefreshBeforeLaunch() && !isCallInProgress()) {
                     vendorCycle.finish()
                     vendorWakeDisabled = true
                     EventLog.log(EventLog.SRC_SERVICE, "SLEEP_NOT_TAKEN")
@@ -613,7 +646,7 @@ class ScreenSaverService : Service() {
             return
         }
         val useVendor = canUseVendorWake()
-        if (useVendor && (!keyguardManager.isDeviceLocked || !rateLimitAllowsVendorWake())) {
+        if (useVendor && (!canRefreshBeforeLaunch() || !rateLimitAllowsVendorWake())) {
             scheduleClockAlarm()
             return
         }

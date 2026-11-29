@@ -103,6 +103,9 @@ class SyncRegressionTest {
             assertTrue(started.await(10, TimeUnit.SECONDS))
             ctx.sendBroadcast(Intent(Intent.ACTION_USER_PRESENT))
             shadowOf(Looper.getMainLooper()).idle()
+            // USER_PRESENT from our redraw is also sent on devices without a keyguard.
+            assertFalse(shadowOf(ctx.getSystemService(AlarmManager::class.java)).scheduledAlarms.isEmpty())
+            ScreenSaverService.onLockEnded?.invoke()
             respond.countDown()
             // The shared serial queue makes this a barrier after the cancelled request.
             DataSync.start(ctx, manual = false, active = { false }) {}.get(10, TimeUnit.SECONDS)
