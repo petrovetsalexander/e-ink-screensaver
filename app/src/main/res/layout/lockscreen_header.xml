@@ -12,43 +12,26 @@
         android:orientation="horizontal"
         android:baselineAligned="false">
 
-        <LinearLayout
-            android:id="@+id/clockSection"
+        <TextView
+            android:id="@+id/clockText"
             android:layout_width="0dp"
             android:layout_weight="1"
-            android:layout_height="wrap_content"
-            android:orientation="vertical">
-
-            <TextView
-                android:id="@+id/clockText"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="00:00"
-                android:textSize="50sp"
-                android:textColor="#000000"
-                android:fontFamily="sans-serif-light"
-                android:letterSpacing="0.05"
-                android:includeFontPadding="false" />
-
-            <TextView
-                android:id="@+id/dateText"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text=""
-                android:textSize="16sp"
-                android:textColor="#333333"
-                android:fontFamily="sans-serif"
-                android:layout_marginTop="4dp"
-                android:includeFontPadding="false" />
-        </LinearLayout>
+            android:layout_height="match_parent"
+            android:text="00:00"
+            android:textSize="50sp"
+            android:textColor="#000000"
+            android:fontFamily="sans-serif-light"
+            android:letterSpacing="0.05"
+            android:gravity="start|center_vertical"
+            android:includeFontPadding="false" />
 
         <LinearLayout
             android:id="@+id/weatherSummary"
             android:layout_width="0dp"
             android:layout_weight="1"
-            android:layout_height="wrap_content"
+            android:layout_height="match_parent"
             android:orientation="vertical"
-            android:gravity="end"
+            android:gravity="end|center_vertical"
             android:layout_marginStart="12dp"
             android:visibility="gone">
 
@@ -56,10 +39,10 @@
                 android:id="@+id/weatherCurrentText"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textSize="16sp"
+                android:textSize="26sp"
                 android:textColor="#000000"
                 android:gravity="end|center_vertical"
-                android:fontFamily="sans-serif"
+                android:fontFamily="sans-serif-light"
                 android:includeFontPadding="false" />
 
             <TextView
@@ -73,14 +56,43 @@
                 android:includeFontPadding="false"
                 android:layout_marginTop="2dp" />
 
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/headerDetails"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:orientation="horizontal"
+        android:baselineAligned="false">
+
+        <TextView
+            android:id="@+id/dateText"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="match_parent"
+            android:textSize="16sp"
+            android:textColor="#333333"
+            android:fontFamily="sans-serif"
+            android:gravity="start|bottom"
+            android:includeFontPadding="false" />
+
+        <FrameLayout
+            android:id="@+id/weatherForecast"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="match_parent"
+            android:layout_marginStart="12dp"
+            android:visibility="gone">
+
             <LinearLayout
                 android:id="@+id/weatherForecastRow"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_gravity="end|bottom"
                 android:orientation="horizontal"
-                android:baselineAligned="false"
-                android:visibility="gone" />
-        </LinearLayout>
+                android:baselineAligned="false" />
+        </FrameLayout>
     </LinearLayout>
 </LinearLayout>

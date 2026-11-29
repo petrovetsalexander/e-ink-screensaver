@@ -158,7 +158,7 @@ class LockScreenActivity : AppCompatActivity() {
     private lateinit var mainContainer: LinearLayout
     private lateinit var backgroundImage: ImageView
     private lateinit var headerRow: LinearLayout
-    private lateinit var clockSection: LinearLayout
+    private lateinit var headerDetails: LinearLayout
     private lateinit var clockText: TextView
     private lateinit var dateText: TextView
 
@@ -178,6 +178,7 @@ class LockScreenActivity : AppCompatActivity() {
     private lateinit var weatherCurrentText: TextView
     private lateinit var weatherDayNightText: TextView
     private lateinit var weatherSummary: LinearLayout
+    private lateinit var weatherForecast: FrameLayout
     private lateinit var weatherForecastRow: LinearLayout
 
     // News
@@ -409,7 +410,7 @@ class LockScreenActivity : AppCompatActivity() {
         mainContainer = findViewById(R.id.mainContainer)
         backgroundImage = findViewById(R.id.backgroundImage)
         headerRow = findViewById(R.id.headerRow)
-        clockSection = findViewById(R.id.clockSection)
+        headerDetails = findViewById(R.id.headerDetails)
         clockText = findViewById(R.id.clockText)
         dateText = findViewById(R.id.dateText)
 
@@ -426,6 +427,7 @@ class LockScreenActivity : AppCompatActivity() {
         weatherCurrentText = findViewById(R.id.weatherCurrentText)
         weatherDayNightText = findViewById(R.id.weatherDayNightText)
         weatherSummary = findViewById(R.id.weatherSummary)
+        weatherForecast = findViewById(R.id.weatherForecast)
         weatherForecastRow = findViewById(R.id.weatherForecastRow)
 
         newsSection = findViewById(R.id.newsSection)
@@ -1045,9 +1047,7 @@ class LockScreenActivity : AppCompatActivity() {
     }
 
     /**
-     * Applies the clock-position setting to the whole header row: the clock and
-     * the weather always sit on opposite sides, so putting the clock on the
-     * right swaps their order and mirrors the alignment of both.
+     * Mirrors both header rows so that the time and date share one column.
      */
     private fun applyClockPosition() {
         val clockOnRight = PrefsManager.getClockPosition(this) == "right"
@@ -1056,44 +1056,29 @@ class LockScreenActivity : AppCompatActivity() {
         val clockGravity = if (clockOnRight) Gravity.END else Gravity.START
         val weatherGravity = if (clockOnRight) Gravity.START else Gravity.END
 
-        clockText.gravity = clockGravity
-        dateText.gravity = clockGravity
-
-        val lp = clockText.layoutParams as LinearLayout.LayoutParams
-        lp.gravity = clockGravity
-        clockText.layoutParams = lp
-
-        val dlp = dateText.layoutParams as LinearLayout.LayoutParams
-        dlp.gravity = clockGravity
-        dateText.layoutParams = dlp
-
-        weatherSummary.gravity = weatherGravity
-        weatherCurrentText.gravity = weatherGravity
+        clockText.gravity = clockGravity or Gravity.CENTER_VERTICAL
+        dateText.gravity = clockGravity or Gravity.BOTTOM
+        weatherSummary.gravity = weatherGravity or Gravity.CENTER_VERTICAL
         weatherDayNightText.gravity = weatherGravity
-        weatherForecastRow.gravity = weatherGravity
+        val forecastParams = weatherForecastRow.layoutParams as FrameLayout.LayoutParams
+        forecastParams.gravity = weatherGravity or Gravity.BOTTOM
+        weatherForecastRow.layoutParams = forecastParams
 
-        // The 12dp gap belongs between the two columns, so it moves to whichever
-        // side of the weather block faces the clock.
-        val gap = (12 * resources.displayMetrics.density).toInt()
-        (weatherSummary.layoutParams as LinearLayout.LayoutParams).apply {
-            marginStart = if (clockOnRight) 0 else gap
-            marginEnd = if (clockOnRight) gap else 0
-            weatherSummary.layoutParams = this
-        }
+        placeWeatherColumn(headerRow, weatherSummary, clockOnRight)
+        placeWeatherColumn(headerDetails, weatherForecast, clockOnRight)
+    }
 
-        // Re-add in the right order only when it actually changed; removeAllViews
-        // on every redraw would throw away the forecast slots for nothing.
-        val clockFirst = headerRow.getChildAt(0) === clockSection
-        if (clockFirst == clockOnRight) {
-            headerRow.removeView(clockSection)
-            headerRow.removeView(weatherSummary)
-            if (clockOnRight) {
-                headerRow.addView(weatherSummary)
-                headerRow.addView(clockSection)
-            } else {
-                headerRow.addView(clockSection)
-                headerRow.addView(weatherSummary)
-            }
+    private fun placeWeatherColumn(row: LinearLayout, weather: View, clockOnRight: Boolean) {
+        val gap = (12 * resources.displayMetrics.density).roundToInt()
+        val params = weather.layoutParams as LinearLayout.LayoutParams
+        params.marginStart = if (clockOnRight) 0 else gap
+        params.marginEnd = if (clockOnRight) gap else 0
+        val index = if (clockOnRight) 0 else 1
+        if (row.indexOfChild(weather) != index) {
+            row.removeView(weather)
+            row.addView(weather, index, params)
+        } else {
+            weather.layoutParams = params
         }
     }
 
@@ -1174,6 +1159,8 @@ class LockScreenActivity : AppCompatActivity() {
         }
 
         updateWeather()
+        headerDetails.visibility = if (dateText.visibility == View.VISIBLE || weatherForecast.visibility == View.VISIBLE)
+            View.VISIBLE else View.GONE
         updateNews()
         updateNotes()
         updateBook()
@@ -1184,7 +1171,7 @@ class LockScreenActivity : AppCompatActivity() {
             PrefsManager.getFontSizeWeather(this).toFloat())
         if (style == renderedWeather) return
         renderedWeather = style
-        weatherForecastRow.visibility = View.GONE
+        weatherForecast.visibility = View.GONE
         val weatherJson = style.json
         if (weatherJson.isNotBlank()) {
             val weather = WeatherData.fromJson(weatherJson)
@@ -1192,8 +1179,8 @@ class LockScreenActivity : AppCompatActivity() {
                 val weatherFontSize = style.size
                 val icon = weatherIconForCode(weather.currentIcon, weather.currentDesc, weather.currentIsDay)
                 weatherCurrentText.text = degrees(weather.currentTemp) + "C"
-                weatherCurrentText.textSize = weatherFontSize + 2f
-                weatherCurrentText.setWeatherIcon(icon, (weatherCurrentText.textSize * 1.35f).roundToInt())
+                weatherCurrentText.textSize = weatherFontSize + 12f
+                weatherCurrentText.setWeatherIcon(icon, weatherCurrentText.textSize.roundToInt())
                 weatherDayNightText.text = "↑ ${degrees(weather.dayTemp)}   ↓ ${degrees(weather.nightTemp)}"
                 weatherDayNightText.textSize = (weatherFontSize - 3f).coerceAtLeast(10f)
                 weatherSummary.visibility = View.VISIBLE
@@ -1204,9 +1191,7 @@ class LockScreenActivity : AppCompatActivity() {
                     for (item in weather.forecast) {
                         weatherForecastRow.addView(buildForecastSlot(item, slotSize))
                     }
-                    weatherForecastRow.visibility = View.VISIBLE
-                } else {
-                    weatherForecastRow.visibility = View.GONE
+                    weatherForecast.visibility = View.VISIBLE
                 }
             } else {
                 weatherSummary.visibility = View.GONE
